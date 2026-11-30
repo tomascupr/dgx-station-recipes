@@ -19,11 +19,11 @@ get a private, OpenAI-compatible endpoint:
   starts with his two commits).
 
 Every recipe carries its own CLI, docs, measured results and licence notices, so you can copy a recipe's directory
-on its own. The GLM and DeepSeek recipes add one GPU, an **RTX PRO 6000 (96 GB)**: neither model fits the GB300's memory, so each MoE
-layer's least-used experts live on the RTX, which computes them in a sidecar process. Without it, the GB300 reads
-those experts from Grace memory on every step; with it, both models run **3-4x faster** on the same box.
+on its own. The GLM, Inkling, and DeepSeek recipes add one GPU, an **RTX PRO 6000 (96 GB)**: none of these checkpoints fit in
+the GB300's HBM, so cold MoE experts live on the RTX and run in a sidecar process overlapped with the GB300.
+Without it, the GB300 reads those experts from Grace memory on every step; with it, all three run **2-4x faster** on the same box.
 
-Output tokens per second, with and without the RTX, the same shapes for both models (footnotes):
+Output tokens per second, with and without the RTX, the same shapes across all three models (footnotes):
 
 | model | setup | code, 1 stream ¹ | reasoning, 1 stream ² | 8 streams ² | 32 streams ² |
 |---|---|---|---|---|---|
@@ -37,11 +37,10 @@ Output tokens per second, with and without the RTX, the same shapes for both mod
 | | GB300 + RTX PRO 6000: [`deepseek-v4.1-flash/`](deepseek-v4.1-flash/), by Garner McCloud | **734** | **501** | **1,373** | **2,524** |
 | | **speedup** | **4.3x** | **3.8x** | **4.2x** | **4.3x** |
 
-1. The same fixed coding prompt (the coding task of Fraser Price's BRRR bench, ~2.6K tokens), greedy, 2,048 tokens
-   out. DeepSeek runs it with thinking off; GLM-5.3-Flash cannot turn thinking off and runs it at reasoning effort
-   low.
-2. GSM8K questions at temperature 1.0 with thinking on (GLM: reasoning effort max), each stream asking the next
-   question when one ends; aggregate over all streams.
+1. The same fixed coding prompt (the coding task of Fraser Price's BRRR bench), greedy, 2,048 tokens out.
+   DeepSeek runs it with thinking off; GLM-5.3-Flash and Inkling 2 Small run it at reasoning effort low.
+2. GSM8K questions at temperature 1.0 with thinking on (GLM: effort max; Inkling: effort high), each stream asking
+   the next question when one ends; aggregate over all streams.
 3. Stock vLLM on the GB300 with the RTX unused: the experts that do not fit in HBM stay in Grace memory and are read
    over NVLink-C2C on every step (`glm-5.3-flash-fp8/baseline/serve-glm53-gb300-stock.sh`). Same box, image, model
    flags and benchmark as the recipe row below it.
@@ -54,10 +53,11 @@ Output tokens per second, with and without the RTX, the same shapes for both mod
    overlap, and `160` GB300 NVFP4 experts (`384` MXFP8), with the RTX unused (`224` NVFP4 experts in pinned Grace UVA)
    against the recipe's `166` GB300 / `138` RTX / `80` Grace split (`inkling-2-small/RESULTS.md`, 2026-11-30).
 
-Both serve 512K tokens per request; the KV cache holds 11.4M tokens for DeepSeek and ~680K for GLM. Each recipe's
-`RESULTS.md` has every shape, the run it comes from and the command that reproduces it (`verify/bench_full.py`);
+DeepSeek and GLM serve 512K tokens per request (KV cache: 11.4M tokens for DeepSeek, ~680K for GLM); Inkling 2 Small
+serves 262K tokens per request (275K KV tokens on the default `166/138/80` split, or 340K on `placement-mix-kv340k.json`).
+Each recipe's `RESULTS.md` has every shape, the run it comes from and the command that reproduces it;
 the DeepSeek GB300-alone run is in `glm-5.3-flash-fp8/RESULTS.md`, since `deepseek-v4.1-flash/` is kept as Garner
-published it. Every run uses 60 s windows except GLM's, which come from a quicker run of the same suite (30 s).
+published it. DeepSeek runs use 60 s windows; GLM and Inkling decode sweeps use 30 s windows.
 DeepSeek is faster than GLM with the RTX for two reasons: its experts are 4-bit (MXFP4) and GLM's 8-bit (FP8), so
 each GLM token reads about 1.8x the expert bytes (8 x 25.2 MB against 6 x 18.8 MB), and the DeepSeek recipe adds
 29 fast-path components.
@@ -66,7 +66,7 @@ each GLM token reads about 1.8x the expert bytes (8 x 25.2 MB against 6 x 18.8 M
 
 ```bash
 git clone https://github.com/tomascupr/dgx-station-recipes.git
-cd dgx-station-recipes/glm-5.3-flash-fp8      # or deepseek-v4.1-flash, with ./ds41 for ./glm53
+cd dgx-station-recipes/glm-5.3-flash-fp8      # or inkling-2-small (./inkling2), or deepseek-v4.1-flash (./ds41)
 ./glm53 install
 ./glm53 up
 ```
