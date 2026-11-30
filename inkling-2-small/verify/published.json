@@ -1,0 +1,13 @@
+{
+  "run": "2026-11-30 B3 (166 GB300 / 138 RTX / 80 Grace, DSpark N=7, 3-way stream overlap, C1-C64 FULL CUDA graphs)",
+  "coding_effort_low_tok_s": 303.7,
+  "decode_tok_s": {
+    "C1": 260,
+    "C4": 505,
+    "C8": 714,
+    "C16": 1029,
+    "C32": 1516
+  },
+  "gsm8k_200_acc": 97.5,
+  "needle_220k": "3/3"
+}

@@ -30,17 +30,41 @@ DEFAULT_GB300_GIB = 199.425
 DEFAULT_RTX_GIB = 87.0
 
 
-def load_profile(path: str | None) -> dict[int, list[int]] | None:
+def load_profile(path: str | None, decode_weight: float = 0.6) -> dict[int, list[float]] | None:
     if path is None:
         return None
-    raw = json.load(open(path))
+    with open(path) as _f:
+        raw = json.load(_f)
+    if isinstance(raw, dict) and raw.get("schema") == "inkling2-route-counts-v2":
+        # Bucketed counts: [bucket][layer][expert]. Buckets <= decode_max_tokens are decode.
+        edges = raw["bucket_edges"]
+        decode_max = raw.get("decode_max_tokens", 64)
+        n_dec_buckets = sum(e <= decode_max for e in edges)
+        buckets = raw["counts"]
+        n_layers = len(buckets[0])
+        out: dict[int, list[float]] = {}
+        for layer in range(n_layers):
+            dec = [sum(buckets[b][layer][e] for b in range(n_dec_buckets)) for e in range(N_EXPERTS)]
+            pre = [sum(buckets[b][layer][e] for b in range(n_dec_buckets, len(buckets))) for e in range(N_EXPERTS)]
+            dec_tot = sum(dec)
+            pre_tot = sum(pre)
+            if dec_tot > 0 and pre_tot > 0:
+                out[layer] = [
+                    decode_weight * (dec[e] / dec_tot) + (1.0 - decode_weight) * (pre[e] / pre_tot)
+                    for e in range(N_EXPERTS)
+                ]
+            elif dec_tot > 0:
+                out[layer] = [dec[e] / dec_tot for e in range(N_EXPERTS)]
+            else:
+                out[layer] = [pre[e] / max(pre_tot, 1) for e in range(N_EXPERTS)]
+        return out
     counts = raw["counts"] if isinstance(raw, dict) and "counts" in raw else raw
     out = {}
     for key, row in counts.items():
         layer = int(key)
         if len(row) != N_EXPERTS:
             raise SystemExit(f"profile layer {layer} has {len(row)} counts, expected {N_EXPERTS}")
-        out[layer] = [int(v) for v in row]
+        out[layer] = [float(v) for v in row]
     return out
 
 
@@ -53,7 +77,8 @@ def _fit(budget: int, column: int) -> int:
 
 
 def place(layers: dict, sizes: dict[str, int], gb300_bytes: int, rtx_bytes: int,
-          profile: dict[int, list[int]] | None) -> dict:
+          profile: dict[int, list[float]] | None, rtx_hottest: bool = False,
+          global_rank: bool = False) -> dict:
     nv = sizes.get("nvfp4")
     mx = sizes.get("mxfp8")
     if nv is None or mx is None:
@@ -83,13 +108,63 @@ def place(layers: dict, sizes: dict[str, int], gb300_bytes: int, rtx_bytes: int,
         return sorted(range(N_EXPERTS), key=lambda e: (-counts[e], e))
 
     out_layers = {}
-    for layer in nv_layers:
-        order = order_for(layer)
-        hot = sorted(order[:n_hot])
-        cold = sorted(order[n_hot:n_hot + n_cold])
-        spill = sorted(order[n_hot + n_cold:])
-        _check_partition(layer, hot, cold, spill)
-        out_layers[str(layer)] = {"quant": "nvfp4", "hot": hot, "cold": cold, "spill": spill}
+    if global_rank and profile is not None:
+        t_hot = n_hot * len(nv_layers)
+        t_cold = n_cold * len(nv_layers)
+        t_gpu = t_hot + t_cold
+        min_hot = min(8, n_hot)
+        norm_p = {}
+        for l in nv_layers:
+            if l not in profile:
+                raise SystemExit(f"profile has no counts for NVFP4 layer {l}")
+            s = sum(profile[l]) or 1.0
+            norm_p[l] = [v / s for v in profile[l]]
+        hot_sets: dict[int, set[int]] = {l: set() for l in nv_layers}
+        cold_sets: dict[int, set[int]] = {l: set() for l in nv_layers}
+        reserved_hot: set[tuple[int, int]] = set()
+        for l in nv_layers:
+            top_l = sorted(range(N_EXPERTS), key=lambda e: (-norm_p[l][e], e))[:min_hot]
+            for e in top_l:
+                reserved_hot.add((l, e))
+                hot_sets[l].add(e)
+        rest = [
+            (norm_p[l][e], l, e)
+            for l in nv_layers
+            for e in range(N_EXPERTS)
+            if (l, e) not in reserved_hot
+        ]
+        rest.sort(key=lambda t: (-t[0], t[1], t[2]))
+        gpu_rest = rest[: max(0, t_gpu - len(reserved_hot))]
+        rem_hot = t_hot - len(reserved_hot)
+        if rtx_hottest:
+            for _, l, e in gpu_rest[:t_cold]:
+                cold_sets[l].add(e)
+            for _, l, e in gpu_rest[t_cold:]:
+                hot_sets[l].add(e)
+        else:
+            for _, l, e in gpu_rest[:rem_hot]:
+                hot_sets[l].add(e)
+            for _, l, e in gpu_rest[rem_hot:]:
+                cold_sets[l].add(e)
+        for layer in nv_layers:
+            hot = sorted(hot_sets[layer])
+            cold = sorted(cold_sets[layer])
+            spill = sorted(e for e in range(N_EXPERTS) if e not in hot_sets[layer] and e not in cold_sets[layer])
+            _check_partition(layer, hot, cold, spill)
+            out_layers[str(layer)] = {"quant": "nvfp4", "hot": hot, "cold": cold, "spill": spill}
+    else:
+        for layer in nv_layers:
+            order = order_for(layer)
+            if rtx_hottest:
+                cold = sorted(order[:n_cold])
+                hot = sorted(order[n_cold:n_cold + n_hot])
+                spill = sorted(order[n_cold + n_hot:])
+            else:
+                hot = sorted(order[:n_hot])
+                cold = sorted(order[n_hot:n_hot + n_cold])
+                spill = sorted(order[n_hot + n_cold:])
+            _check_partition(layer, hot, cold, spill)
+            out_layers[str(layer)] = {"quant": "nvfp4", "hot": hot, "cold": cold, "spill": spill}
     for layer in mx_layers:
         out_layers[str(layer)] = {
             "quant": "mxfp8", "hot": list(range(N_EXPERTS)), "cold": [], "spill": [],
@@ -169,6 +244,9 @@ def main() -> None:
     p.add_argument("--profile")
     p.add_argument("--gb300-expert-gib", type=float, default=DEFAULT_GB300_GIB)
     p.add_argument("--rtx-expert-gib", type=float, default=DEFAULT_RTX_GIB)
+    p.add_argument("--rtx-hottest", action="store_true")
+    p.add_argument("--global-rank", action="store_true")
+    p.add_argument("--decode-weight", type=float, default=0.6)
     p.add_argument("--cache")
     p.add_argument("--out", required=True)
     a = p.parse_args()
@@ -182,7 +260,8 @@ def main() -> None:
     sizes = assert_uniform(layers)
     placed = place(
         layers, sizes, round(a.gb300_expert_gib * GIB), round(a.rtx_expert_gib * GIB),
-        load_profile(a.profile),
+        load_profile(a.profile, decode_weight=a.decode_weight),
+        rtx_hottest=a.rtx_hottest, global_rank=a.global_rank,
     )
     placed["meta"]["expert_bytes"] = expert_bytes
     placed["meta"]["other_bytes"] = other_bytes

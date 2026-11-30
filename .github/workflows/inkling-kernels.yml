@@ -1,4 +1,4 @@
-name: inkling-kernels
+name: inkling-2-small
 
 on:
   pull_request:
@@ -13,15 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: unit tests and build.sh --dry-run
+      - name: CPU unit tests and script safety checks
         run: |
           python3 -m venv .venv
           .venv/bin/pip install --quiet numpy
-          .venv/bin/python -m unittest discover -s inkling-2-small/verify -q
-      - name: nvcc if this runner has it
-        run: |
-          if command -v nvcc >/dev/null 2>&1 || { [ -n "${CUDA_HOME:-}" ] && [ -x "${CUDA_HOME}/bin/nvcc" ]; }; then
-            inkling-2-small/kernels/build.sh
-          else
-            echo "nvcc is not installed; compile step skipped"
-          fi
+          .venv/bin/python -m unittest discover -s inkling-2-small/verify -v

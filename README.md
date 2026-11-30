@@ -3,7 +3,10 @@
 Serving recipes for an NVIDIA **DGX Station GB300**, each one a tested, one-command way to run a model on it and
 get a private, OpenAI-compatible endpoint:
 
-- **[`inkling-2-small/`](inkling-2-small/), Inkling 2 Small (native NVFP4 + MXFP8): by Tomas Cupr.** A CPU-side port of the expert split onto `thinkingmachines/Inkling-2-Small` at `8361e7a31`. Not run on the Station. No measured tok/s. `./inkling2 up` will not stop dsv41.
+- **[`inkling-2-small/`](inkling-2-small/), Inkling 2 Small (native NVFP4 + MXFP8 + DSpark): by Tomas Cupr.**
+  A 366.5 GiB hybrid MoE checkpoint served at **304 tok/s** (coding, 1 stream) and **1,516 tok/s** (32 streams)
+  via a zero-patch vLLM hook, an RTX PRO 6000 SM120 Triton sidecar, pinned Grace NVLink-C2C `HummingNVFP4Experts`
+  spill, 3-way CUDA stream overlap, FULL CUDA graphs, and DSpark MTP (`97.5%` GSM8K-200, `3/3` 220K needle).
 - **[`kimi-k3.1-pro/`](kimi-k3.1-pro/), Kimi K3.1 Pro (2-bit experts): by Tomas Cupr.** A 2.78-trillion-parameter
   model with a 1.45 TiB checkpoint, whole, at about 30 tokens/s on the Station plus an RTX PRO 6000: routed experts
   repacked to 2 bits and spread over the RTX, the GB300 and Grace memory, under stock vLLM. Weights:
@@ -27,6 +30,9 @@ Output tokens per second, with and without the RTX, the same shapes for both mod
 | GLM-5.3-Flash (native FP8) | GB300 alone ³ | 75 | 82 | 147 | 176 |
 | | GB300 + RTX PRO 6000: [`glm-5.3-flash-fp8/`](glm-5.3-flash-fp8/), by Tomas Cupr | **217** | **242** | **617** | **633** |
 | | **speedup** | **2.9x** | **3.0x** | **4.2x** | **3.6x** |
+| Inkling 2 Small (NVFP4 + MXFP8) | GB300 alone ⁵ | 139 | 122 | 225 | 499 |
+| | GB300 + RTX PRO 6000: [`inkling-2-small/`](inkling-2-small/), by Tomas Cupr | **304** | **260** | **714** | **1,516** |
+| | **speedup** | **2.2x** | **2.1x** | **3.2x** | **3.0x** |
 | DeepSeek-V4.1-Flash-1017 | GB300 alone ⁴ | 171 | 130 | 326 | 584 |
 | | GB300 + RTX PRO 6000: [`deepseek-v4.1-flash/`](deepseek-v4.1-flash/), by Garner McCloud | **734** | **501** | **1,373** | **2,524** |
 | | **speedup** | **4.3x** | **3.8x** | **4.2x** | **4.3x** |
@@ -44,6 +50,9 @@ Output tokens per second, with and without the RTX, the same shapes for both mod
    runs at most 24 requests at once (`glm-5.3-flash-fp8/baseline/serve-deepseek-gb300-stock.sh`). Measured for
    this repository on 2026-11-06 with Garner's benchmark, unchanged. The recipe row below it is Garner's release
    run; on the Station this baseline ran on, his recipe measured the same or slightly more.
+5. Same `inkling-2-small` vLLM image (`inkling-2-mini`), DSpark (`7` drafts), C1–C64 FULL CUDA graphs, 3-way stream
+   overlap, and `160` GB300 NVFP4 experts (`384` MXFP8), with the RTX unused (`224` NVFP4 experts in pinned Grace UVA)
+   against the recipe's `166` GB300 / `138` RTX / `80` Grace split (`inkling-2-small/RESULTS.md`, 2026-11-30).
 
 Both serve 512K tokens per request; the KV cache holds 11.4M tokens for DeepSeek and ~680K for GLM. Each recipe's
 `RESULTS.md` has every shape, the run it comes from and the command that reproduces it (`verify/bench_full.py`);

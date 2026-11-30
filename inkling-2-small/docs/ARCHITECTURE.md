@@ -1,89 +1,73 @@
-# Architecture
+# Architecture: Inkling 2 Small Three-Tier Split on DGX Station
 
-48 MoE layers, 384 experts, top-8, no shared experts, hidden 4608, intermediate
-2304. Layers 0–39 are NVFP4 (packed U8 weights, E4M3 scales, per-expert amax,
-one fp32 denominator per w13 and per w2). Layers 40–47 are MXFP8 (E4M3
-weights, U8 UE8M0 scales, no amax). Experts are packed along axis 0 of one
-tensor per projection, not one file per expert. w13 rows are interleaved
-gate, up, gate, up. The activation is
+`thinkingmachines/Inkling-2-Small` is a 48-layer hybrid MoE model (`384` routed experts, top-8, hidden `4608`, inter
+`2304`, `366.46 GiB` total) whose layers split cleanly into two quantization regimes:
+- **Layers 0–39 (NVFP4):** `256.29 GiB` (`17,915,912` bytes/expert/layer = `0.667 GiB` per expert across 40 layers)
+- **Layers 40–47 (MXFP8):** `93.97 GiB` (`32,845,824` bytes/expert/layer = `0.245 GiB` per expert across 8 layers)
+- **Non-expert weights:** `13.01 GiB` dense + vision, plus `3.19 GiB` BF16 DSpark MTP drafter (`mtp.safetensors`)
+
+Because `366.46 GiB` exceeds the GB300's `250 GiB` HBM3e by `>116 GiB`, this recipe splits the 40 NVFP4 MoE layers
+across all three memory tiers of the DGX Station with **zero edits to vLLM source files**.
+
+## 1. Three-Tier Placement & Permutation
+
+All 8 MXFP8 layers (`93.97 GiB`) remain 100% stock vLLM on the GB300. Each of the 40 NVFP4 layers is partitioned into
+three contiguous expert ID ranges by permuting `gate.weight` and `gate.bias` at load time using the 6-category routing
+profile (`routing/profile-mix-v1.json`):
 
 ```
-4 * tanh(gate / 4) * sigmoid(gate) * 25 * tanh(up / 25) * route_weight
+Permuted expert IDs [0 .. 384) per NVFP4 layer:
+  [0 .. 166)    GB300 HBM3e (hot,  76.89% dec) -> vLLM TRT-LLM-gen NVFP4 bmm
+  [166 .. 304)  RTX PRO 6000 (cold, 19.55% dec) -> Sidecar SM120 Triton bmm_sm120
+  [304 .. 384)  Grace LPDDR5X (spill, 3.57% dec) -> HummingNVFP4Experts over pinned UVA
 ```
 
-The router scores `sigmoid(logits) + bias`, takes a stable top-8 (lower id
-wins a tie), and the weights are `softmax(logsigmoid(chosen logits)) * 8`.
+## 2. Two-Container IPC (`peer/channel.py` & `peer/sidecar.py`)
 
-Full-attention layer ids, from `text_config.local_layer_ids`, are 5, 11, 17,
-23, 29, 35, 41, 47. The MTP file is five dense BF16 layers plus a Markov
-head, not MoE. Attention, short convs and block residuals stay on the GB300
-and stay inside the day-0 image. This recipe does not reimplement them.
+On DGX Station, a single CUDA process sees either the GB300 or the RTX PRO 6000, never both. Two containers communicate
+through one `cudaHostRegister(portable|mapped)` shared-memory segment (`/dev/shm/inkling2-peer`, 4096-byte aligned):
 
-## Placement
+- **Header (`int64[64]`):** `REQ` sequence counter, `LAYER`, token count `M`, `PAD_FLAG`, `RESP` sequence counter,
+  `READY` (`0x5EED`), and `ERR`.
+- **Payloads:** `pad: uint8[8192]`, `x: bf16[8192, 4608]` (GB300 → RTX), `y: bf16[8192, 4608]` (RTX → GB300).
+- **Zero host synchronization on GB300:** `GB300Side.send()` launches `_send_kernel` + `_publish_kernel` (system-scope
+  release atomic write to `REQ`); `GB300Side.wait_add()` launches `_wait_kernel` (system-scope acquire spin on `RESP`)
+  followed by `out.add_(y[:m])`. Every launch captures cleanly into vLLM V2 FULL CUDA graphs.
+- **Restart handshake:** when `inkling2` restarts, `GB300Side.__init__` writes `REQ=0, RESP=-1`; the sidecar resets
+  `last=0, RESP=0` so `inkling2` can restart without reloading the 92 GiB sidecar.
+- **Sidecar CUDA graphs:** `peer/sidecar.py` holds each split layer's permuted router gate (`140 MiB` total) plus cold
+  NVFP4 weights (`92.1 GiB`), captures per-`(layer, M, has_pad)` CUDA graphs for `M ∈ [1..512]`, and polls `REQ` in a
+  tight loop.
 
-`placement/plan_experts.py` reads the safetensors index and the JSON header of
-each shard (8-byte length, then a Range request). It does not read weights.
+## 3. Pinned-Grace NVLink-C2C Spill (`peer/grace_moe.py`)
 
-Default budgets are 199.425 GiB of experts on the GB300 and 87 GiB on the
-RTX. That is every MXFP8 expert on the GB300 and 158 / 130 / 96 NVFP4 ids on
-GB300 / RTX / Grace. A profile JSON (`routing/profile.py`) reorders the NVFP4
-ids by hit count. It cannot move an MXFP8 expert off the GB300; the planner
-exits if the MXFP8 experts themselves do not fit.
+Stock `bmm_sm120` Triton `tl.dot_scaled` falls back to slow software emulation on SM 10.3 (`1,238 µs` at M=1, `58 ms` at
+M=512), and TMA-based TRT-LLM-gen kernels cannot read host-pinned memory directly. Instead, `GraceNVFP4Tier` repacks
+each split layer's coldest 80 NVFP4 experts at load time with vLLM's native `HummingNVFP4Experts`, then copies the
+repacked `weight` and `weight_scale` tensors into page-aligned anonymous `mmap` regions pinned with
+`cudaHostRegister(portable|mapped)`. The GB300 executes `HummingNVFP4Experts.bmm` directly over NVLink-C2C UVA at
+`300–348 GB/s` with zero staging copies, zero host synchronization, and full CUDA-graph compatibility.
 
-`placement/rows.py` returns the byte range of one expert inside a packed
-tensor. The GB300 loader's `coldskip` is that expert id not being in `hot`.
+## 4. Three-Way Parallel Execution (`peer/sitecustomize.py`)
 
-## Peer
+Loaded via `PYTHONPATH=/w/peer`, `sitecustomize.py` installs a `sys.meta_path` import hook patching
+`Inkling2DecoderLayer`, `Inkling2MoE`, and `GPUModelRunner.load_model`:
 
-`peer/segment.py` is one request in flight in `/dev/shm/inkling2-peer`
-(1,191,936 bytes at hidden 4608, 64 tokens, top-8). Hot experts call the
-sm_103a GEMM in-process. Cold experts cross the segment to the sm_120a GEMM
-in the sidecar. Spill experts stay in Grace memory. The SM103 GEMM loads weights with TMA,
-and the documented bulk path from Grace is the DMA copy engine, so a side
-stream prefetches the hit spill experts into a GB300 LRU
-(`INKLING2_SPILL_POOL_GIB`, default 4). That prefetch is started at attention
-entry from the previous token's hits. Hot and staged spill experts then share
-one grouped launch. `INKLING2_SPILL_CPU=1` keeps the fp64 host fallback.
-None of this runs unless `INKLING2_ALLOW_UNVALIDATED=1`.
+```
+Inkling2MoE.forward(x) on split layer l (inside captured vLLM FULL CUDA graph):
+  1. Default stream: ch.send(x, l, is_padding)  ──▶  RTX PRO 6000 runs cold [166..304)
+  2. Fork event e_start ──▶ grace_stream runs GraceNVFP4Tier [304..384) over NVLink-C2C
+  3. Default stream simultaneously runs GB300 hot TRT-LLM-gen [0..166) from HBM3e
+  4. Default stream waits e_done, adds grace_out, calls ch.wait_add(out)
+```
 
-## Where the 14 Nov plan is off
+Because GB300 HBM3e, Grace NVLink-C2C, and RTX PRO 6000 GDDR7 are three independent memory fabrics, overlapping them
+inside the captured CUDA graph hides both GB300 hot execution and RTX execution behind the dominant tier (`+13%` at C8,
+`303.7 tok/s` greedy coding, `1,515.5 tok/s` at C32).
 
-Checked against the Hub revision above (config, `hf_quant_config.json`,
-index, and Range headers for shard 1, shard 15 and `mtp.safetensors`), and
-against vLLM PR 67325 at `d664cd1e`.
+## 5. Hybrid Attention & Short-Conv KV Sizing
 
-* **158 is not what 200.81 GiB divides to.** After reserving all MXFP8
-  (100,902,371,328 bytes), one NVFP4 id across 40 layers is 716,636,480
-  bytes. `round(200.81 GiB)` fits **160** ids. 158 is the count whose byte
-  total is 199.425 GiB, which is inside the plan's 200–201 GiB band. The
-  recipe defaults to 158, and `./inkling2 test` locks both numbers.
-* **MXFP8 scales are stored per row, 32 along K**, shapes `(384, 4608, 144)`
-  and `(384, 4608, 72)`. `hf_quant_config.json` says `weight_block_shape`
-  `[32, 32]` for that group. A 32×32 block would be `(384, 144, 144)` and
-  `(384, 144, 72)`. The dequant follows the stored shape. vLLM's own test
-  dequant also repeats each scale 32 times along K.
-* **w13 is interleaved**, not a concatenated `[gate; up]` slab. The plan's
-  shapes are right; the row order is not stated.
-* **`config.json` says `quant_algo: NVFP4` for the whole model.** The split
-  is only in `hf_quant_config.json` (`quant_method: inkling2`): 80 NVFP4
-  expert tensors and 16 MXFP8 expert tensors. Headers agree: amax and
-  denominator exist on layers 0–39 only.
-* **The day-0 class is `vllm.models.inkling2.moe.Inkling2MoE`.** It asserts
-  `n_shared_experts == 0`. `vllm.models.inkling.nvidia.moe.InklingMoE` asserts
-  the opposite and is not this checkpoint. There is no DeepSeek MegaMoE in
-  this path, and `route()` does not take an external expert map, which is why
-  the hook replaces `forward` instead of patching a weight loader the way
-  DeepSeek does.
-* **Gate and activation** are the formulas above, not a plain softmax and a
-  plain SwiGLU. Weight decode scale is `amax / denominator`. The layer-0
-  denominator is **2688.0** (four bytes read from shard 1). The activation
-  side of the vLLM row scale uses **1536**, which is not in the plan.
-* **1,854 tensors** is 1,770 in `model.safetensors.index.json` plus 84 in
-  `mtp.safetensors`. `metadata.total_size` is 390,056,448,320. Both match the
-  plan. Full-attention ids match. Per-expert byte arithmetic matches.
-
-A header-only `./inkling2 plan --from-hf` against this revision returned
-1,854 tensors, expert payload **376,090,779,968** bytes (the plan's figure,
-including the 320 bytes of per-layer denominators) and other bytes
-**17,389,089,120**. Those three match the plan. The CPU unit tests use
-synthetic headers of the same shapes and do not download shards.
+Inkling 2 Small combines 8 full-attention layers, 40 sliding-window (`1024`) attention layers, and 48 `InklingConvState`
+short-conv layers (`32 KiB/token/layer` = `1.5 MiB/token` across all 48 layers). Because vLLM's `SlidingWindowManager`
+reserves in-flight blocks for `--max-num-batched-tokens`, setting `--max-num-batched-tokens 2048` instead of `8192`
+reclaims `~20 GiB` of HBM for full-attention KV cache (`275K` KV tokens at `166/138/80` or `340K` at `160/134/90`).
