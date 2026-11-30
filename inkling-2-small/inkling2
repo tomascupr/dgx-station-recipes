@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# inkling2: Inkling 2 Small (NVFP4 + MXFP8) on DGX Station GB300 + RTX PRO 6000.
+# up/down never stop dsv41.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")" && pwd)
+: "${INKLING2_HOME:=$HOME/.inkling2}"
+# shellcheck disable=SC1091
+. "$ROOT/config/recipe.env"
+CONFIG=${INKLING2_CONFIG:-$INKLING2_HOME/config.env}
+if [ -f "$CONFIG" ]; then . "$CONFIG"; fi
+
+: "${INKLING2_IMAGE:=$INKLING2_SUPPORTED_IMAGE}"
+: "${INKLING2_PORT:=$INKLING2_DEFAULT_PORT}"
+: "${INKLING2_HOST:=$INKLING2_DEFAULT_HOST}"
+: "${INKLING2_SEGMENT:=$INKLING2_DEFAULT_SEGMENT}"
+: "${INKLING2_GB300_EXPERT_GIB:=$INKLING2_DEFAULT_GB300_EXPERT_GIB}"
+: "${INKLING2_RTX_EXPERT_GIB:=$INKLING2_DEFAULT_RTX_EXPERT_GIB}"
+: "${INKLING2_SERVED_NAME:=$INKLING2_DEFAULT_SERVED_NAME}"
+: "${INKLING2_GPU_UTIL:=$INKLING2_DEFAULT_GPU_UTIL}"
+: "${INKLING2_MAX_MODEL_LEN:=$INKLING2_DEFAULT_MAX_MODEL_LEN}"
+: "${INKLING2_MAX_NUM_SEQS:=$INKLING2_DEFAULT_MAX_NUM_SEQS}"
+: "${INKLING2_MAX_NUM_BATCHED_TOKENS:=$INKLING2_DEFAULT_MAX_NUM_BATCHED_TOKENS}"
+: "${INKLING2_DSPARK_TOKENS:=$INKLING2_DEFAULT_DSPARK_TOKENS}"
+: "${INKLING2_RTX_BACKEND:=$INKLING2_DEFAULT_RTX_BACKEND}"
+: "${INKLING2_GRACE_OVERLAP:=$INKLING2_DEFAULT_GRACE_OVERLAP}"
+: "${INKLING2_SELFCHECK:=$INKLING2_DEFAULT_SELFCHECK}"
+: "${INKLING2_DECODE_GRAPH_REQS:=$INKLING2_DEFAULT_DECODE_GRAPH_REQS}"
+: "${INKLING2_PREFILL_GRAPH_TOKENS:=$INKLING2_DEFAULT_PREFILL_GRAPH_TOKENS}"
+: "${INKLING2_MODEL_DIR:=/data/models/Inkling-2-Small}"
+: "${INKLING2_PLACEMENT:=$ROOT/routing/placement-mix-v1.json}"
+: "${INKLING2_API_KEY_FILE:=$INKLING2_HOME/api-key}"
+: "${INKLING2_GPU_IDLE_MIB:=2048}"
+
+export INKLING2_HOME INKLING2_IMAGE INKLING2_MODEL_REPO INKLING2_MODEL_REV
+export INKLING2_GPU_IDLE_MIB INKLING2_MODEL_DIR INKLING2_PORT INKLING2_HOST
+export INKLING2_SEGMENT INKLING2_PLACEMENT INKLING2_API_KEY_FILE
+export INKLING2_GB300_EXPERT_GIB INKLING2_RTX_EXPERT_GIB INKLING2_SERVED_NAME
+export INKLING2_GPU_UTIL INKLING2_MAX_MODEL_LEN INKLING2_MAX_NUM_SEQS
+export INKLING2_MAX_NUM_BATCHED_TOKENS INKLING2_DSPARK_TOKENS INKLING2_RTX_BACKEND
+export INKLING2_GRACE_OVERLAP INKLING2_SELFCHECK
+export INKLING2_DECODE_GRAPH_REQS INKLING2_PREFILL_GRAPH_TOKENS
+
+log() { printf '[inkling2] %s\n' "$*"; }
+die() { printf '[inkling2] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+inkling2: Inkling 2 Small (native NVFP4 + MXFP8 + DSpark) on a DGX Station
+
+  inkling2 up
+  inkling2 down
+  inkling2 status
+  inkling2 logs [inkling2|inkling2-sidecar]
+  inkling2 verify [--quick]
+  inkling2 plan [--profile FILE] [--from-hf] [--out FILE]
+  inkling2 test
+
+up starts the two-container 3-tier split: RTX PRO 6000 sidecar (138 cold NVFP4
+experts) + GB300 vLLM (166 hot NVFP4 + 384 MXFP8 + DSpark MTP + 80 Grace UVA
+spill experts) with 3-way stream overlap and FULL CUDA graphs.
+
+up never stops dsv41. If ds41 or ds41-sidecar exists, up refuses until the
+owner stops it explicitly with that recipe's own ./ds41 down.
+EOF
+}
+
+cmd_plan() {
+  local out="$INKLING2_HOME/placement.json" from_hf=1
+  local -a pass=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --out) out=$2; shift ;;
+      --index) from_hf=0; pass+=(--index "$2"); shift ;;
+      --headers-dir) from_hf=0; pass+=(--headers-dir "$2"); shift ;;
+      --profile|--gb300-expert-gib|--rtx-expert-gib|--decode-weight|--cache|--repo|--revision)
+        pass+=("$1" "$2"); shift ;;
+      --rtx-hottest|--global-rank) pass+=("$1") ;;
+      --from-hf) from_hf=1 ;;
+      *) die "unknown plan option: $1" ;;
+    esac
+    shift
+  done
+  mkdir -p "$(dirname "$out")"
+  local -a args=(--out "$out")
+  if [ "$from_hf" = 1 ]; then args+=(--from-hf); fi
+  args+=(--gb300-expert-gib "$INKLING2_GB300_EXPERT_GIB" --rtx-expert-gib "$INKLING2_RTX_EXPERT_GIB")
+  if [ "${#pass[@]}" -gt 0 ]; then args+=("${pass[@]}"); fi
+  python3 "$ROOT/placement/plan_experts.py" "${args[@]}"
+}
+
+cmd_test() {
+  python3 -m unittest discover -s "$ROOT/verify" -v
+}
+
+cmd_verify() { exec "$ROOT/verify/verify.sh" "$@"; }
+cmd_up() { exec "$ROOT/serve/serve.sh" up; }
+cmd_down() { exec "$ROOT/serve/serve.sh" down; }
+cmd_status() { exec "$ROOT/serve/serve.sh" status; }
+cmd_logs() { exec "$ROOT/serve/serve.sh" logs "$@"; }
+
+case "${1:-}" in
+  up) shift; cmd_up "$@" ;;
+  down) shift; cmd_down "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  logs) shift; cmd_logs "$@" ;;
+  verify) shift; cmd_verify "$@" ;;
+  plan) shift; cmd_plan "$@" ;;
+  test) shift; cmd_test "$@" ;;
+  help|--help|-h) usage ;;
+  "") usage; exit 2 ;;
+  *) usage; exit 2 ;;
+esac
