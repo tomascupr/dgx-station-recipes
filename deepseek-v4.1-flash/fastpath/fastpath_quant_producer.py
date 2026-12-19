@@ -1,6 +1,6 @@
 """ds41 fastpath component "quant_producer": the W4 seam produces wq_a's MXFP8 input for single-request decode.
 
-At T = 6 and T = 8 (one request, FULL CUDA graph: the batch-1 DSpark verify widths) the seam that ends each layer
+At T = 4, 6 and 8 (the FULL CUDA graphs for a single DSpark request) the seam that ends each layer
 already computes the next attention input in BF16, and vLLM then quantizes it to MXFP8 for the wq_a + wkv GEMM
 (FlashInfer's `mxfp8_e4m3_quantize`, a separate launch). This component swaps the seam launch for a qualified variant
 of the same kernel (`lib_seam_quant_cs16.so`, cluster 16, one token per cluster, source in
@@ -11,7 +11,7 @@ stock ones; every other width and the drafter keep the stock quantize.
 There is exactly one capture traversal and one production graph per descriptor (no alternate graph set, no runtime
 selector). Each fused capture must engage on 39 of the 40 attention inputs (layer 0's input does not come from a
 seam) and must not capture the stock quantize kernel for any of them; anything else raises before the server is
-ready. The component prints its ACTIVE line after the target graph manager's capture has fused both widths.
+ready. The component prints its ACTIVE line after the target graph manager's capture has fused all three widths.
 
 Hooks: fastpath_boundary (seam launch + seam publication), kernels.linear.mxfp8.flashinfer (quantize call, plus a
 rebind of the closure the hook's low-latency GEMM path captured), v1.worker.gpu.model_runner (load / capture
@@ -33,7 +33,7 @@ PROFILE_ONLY = False
 CAPTURE_RECORD = None
 NORM_PTRS = set()
 FUSE_FORWARD = False
-FUSED_WIDTHS = (6, 8)
+FUSED_WIDTHS = (4, 6, 8)
 ATTN_NORMS = 40           # target layers
 SEAM_FED_INPUTS = 39      # every attention input except layer 0's
 

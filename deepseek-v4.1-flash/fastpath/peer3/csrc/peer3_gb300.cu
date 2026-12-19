@@ -19,7 +19,12 @@ __global__ void __launch_bounds__(kSendThreads) send_kernel(const IdT* __restric
   const int t = blockIdx.x;
   __shared__ uint64_t ids_s;
   const uint32_t tag = peer3::current_tag(state, layer, T);
-  if (t == 0 && threadIdx.x == 32) peer3::post_prev_wait(seg, stats, tag);
+  if (t == 0 && threadIdx.x == 32) {
+    peer3::post_prev_wait(seg, stats, tag);
+    if (T > peer3::kBaseTokens)
+      *reinterpret_cast<uint64_t*>(seg + peer3::kOffRec + peer3::kRecExtT) =
+          (uint64_t(tag) << 32) | uint32_t(T);
+  }
   if (threadIdx.x < 32) {
     const uint64_t ids48 =
         peer3::split_routes(topk_ids + t * peer3::kTopk, row_map, hot_ids + t * peer3::kTopk, threadIdx.x);
@@ -56,7 +61,7 @@ __global__ void __launch_bounds__(kFinishThreads) finish_kernel(__nv_bfloat16* y
     if (threadIdx.x == 0) ok = peer3::wait_done(seg, tag, max_spins, t == 0 ? stats : nullptr) ? 1 : 0;
     __syncthreads();
     if (mine && ok) {
-      const char* out = seg + peer3::kOffOut + uint64_t(t) * peer3::kHidden * 2;
+      const char* out = seg + peer3::out_off(t);
       uint4 o[kFinishChunks];
 #pragma unroll
       for (int i = 0; i < kFinishChunks; ++i) {

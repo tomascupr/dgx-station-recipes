@@ -8,6 +8,7 @@ import functools
 import json
 import re
 import threading
+from collections.abc import Iterable
 from typing import Any
 
 from transformers import BatchEncoding, TokenizersBackend
@@ -77,15 +78,23 @@ def _unescape(text: str) -> str:
     return _UNESCAPE.sub(lambda m: m.group(1), text)
 
 
+def _added_token_pattern(tokens: Iterable[str]) -> str:
+    """Keep leftmost-longest matching without trying every placeholder at each '<' in source code."""
+    groups: dict[str, list[str]] = collections.defaultdict(list)
+    # Three characters separate <｜p and <|p (the two large placeholder families) from template tokens.
+    # Longest first also puts any shorter prefix-only token after its extensions. Keep groups noncapturing
+    # so the segment splitter below returns only the complete token and the text between matches.
+    for token in sorted(tokens, key=len, reverse=True):
+        groups[token[:3]].append(re.escape(token[3:]))
+    return "|".join(re.escape(prefix) + "(?:" + "|".join(tails) + ")" for prefix, tails in groups.items())
+
+
 class _SpecialSpellingEscaper:
     """Escape added-token spellings in client text so they render, and later encode, as plain text."""
 
     def __init__(self, added_vocab: dict[str, int]) -> None:
-        def pattern(tokens):
-            return re.compile("|".join(map(re.escape, sorted(tokens, key=len, reverse=True))))
-
-        self._all = pattern(added_vocab)
-        self._assistant = pattern(t for t in added_vocab if t not in _GROUNDING_TOKENS)
+        self._all = re.compile(_added_token_pattern(added_vocab))
+        self._assistant = re.compile(_added_token_pattern(t for t in added_vocab if t not in _GROUNDING_TOKENS))
 
     def escape(self, text: str, assistant: bool = False) -> str:
         if not isinstance(text, str):
@@ -252,8 +261,7 @@ class _SegmentEncoder:
         self._backend = tokenizer.backend_tokenizer
         self._plain_tokenizer = None
         self._added = dict(added_vocab)
-        alternatives = sorted(self._added, key=len, reverse=True)
-        self._split = re.compile("(" + "|".join(map(re.escape, alternatives)) + ")")
+        self._split = re.compile("(" + _added_token_pattern(self._added) + ")")
         self._cache: collections.OrderedDict[str, array.array] = collections.OrderedDict()
         self._cached_tokens = 0
         self._max_cached_tokens = max_cached_tokens

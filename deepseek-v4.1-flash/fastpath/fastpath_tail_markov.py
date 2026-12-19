@@ -5,8 +5,8 @@ position: an embedding lookup of the previous token, the Markov bias GEMM (cuBLA
 ``sample_pos - 1``, the Gumbel block kernel, a torch argmax over the block winners, a gather and a copy into
 ``draft_tokens``: 8-9 launches, ~22 us at batch 1. This component keeps the bias GEMM exactly as production calls it
 (same module, same shapes, so cuBLAS returns the same bits) and replaces everything else with one Triton kernel per
-position, after the idea in NVIDIA vLLM #61869 (``spec_decode/dspark/fused_sample.py``), adapted to this nightly's
-``gumbel_sample``: no ``spec_step_seed``, the draw is keyed by ``(seed, sample_pos - 1 + salt, token)``.
+position, after the idea in NVIDIA vLLM #61869 (``spec_decode/dspark/fused_sample.py``). As in vLLM #61161, the draw
+is keyed by ``(spec_step_seed(seed, step), sample_pos - 1 + salt, token)`` to keep revisited positions independent.
 
 Each program handles one (request, 1024-token vocab block), exactly gumbel_sample's tiling:
   logits = bf16(fp32(base) + fp32(bias))             # torch's BF16 add: fp32 sum, one RNE rounding
@@ -60,18 +60,34 @@ def build_sampler(spec):
     return FusedMarkovSampler(spec.max_num_reqs, spec.vocab_size, w1, spec.use_fp64_gumbel)
 
 
+def _active_k_for_batch(spec, num_reqs: int, n_spec: int) -> int:
+    # Match serve.sh dynamic SD schedule: C9..32 only verify 3 drafts, C2..8 only verify 5.
+    if num_reqs >= 9:
+        return min(3, n_spec)
+    if num_reqs >= 2:
+        return min(5, n_spec)
+    return n_spec
+
+
 def fused_sample_sequential(spec, num_reqs: int, head_hidden) -> None:
     """Drop-in for DSparkSpeculator._sample_sequential (full vocabulary, probabilistic drafts)."""
     sampler = spec._w5_markov
     n_spec = spec.num_speculative_steps
+    k_act = _active_k_for_batch(spec, num_reqs, n_spec)
     num_sample = num_reqs * n_spec
-    sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
+    if k_act < n_spec:
+        s_idx = spec.sample_indices[:num_sample].view(num_reqs, n_spec)[:, :k_act].reshape(-1)
+        idx_map = spec.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)[:, :k_act].reshape(-1)
+        sample_pos = spec.sample_pos[:num_sample].view(num_reqs, n_spec)[:, :k_act].reshape(-1)
+    else:
+        s_idx = spec.sample_indices[:num_sample]
+        idx_map = spec.sample_idx_mapping[:num_sample]
+        sample_pos = spec.sample_pos[:num_sample]
+    sample_hidden = head_hidden[s_idx]
     base_logits = spec.model.compute_draft_logits(sample_hidden)
-    base_logits = base_logits.view(num_reqs, n_spec, base_logits.shape[-1])
-    idx_map = spec.sample_idx_mapping[:num_sample]
-    sample_pos = spec.sample_pos[:num_sample]
+    base_logits = base_logits.view(num_reqs, k_act, base_logits.shape[-1])
     embed = sampler.embed_anchor(spec.input_buffers.input_ids, spec._anchor_idx, num_reqs)
-    for i in range(n_spec):
+    for i in range(k_act):
         bias = spec.model.markov_bias(embed)
         sampler.sample_step(base_logits, bias, i, idx_map, sample_pos, spec.temperature, spec.seeds,
                             spec.draft_logits, spec.draft_tokens)

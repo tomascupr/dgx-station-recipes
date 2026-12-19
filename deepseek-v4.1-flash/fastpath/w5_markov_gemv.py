@@ -7,11 +7,11 @@ both run in one kernel per position:
   every program owns BLOCK_ROWS rows of w2 (and of the base logits) for ALL requests of the batch;
   bias tile [BLOCK_ROWS, R_PAD] = w2_tile [BLOCK_ROWS, 256] @ embed^T [256, R_PAD]   (tensor cores, fp32 accumulate)
   logits = bf16(fp32(base) + fp32(bf16(bias)))   -- production's two roundings: the GEMM output, then the add
-  q cache store, Gumbel noise (production's murmur3 draw, keyed by (seed, sample_pos - 1 + salt, token)), per-request
+  q cache store, Gumbel noise (production's murmur3 draw, keyed by (step seed, sample_pos - 1 + salt, token)), per-request
   block winner, one packed 64-bit atomic max per request; the last program to arrive writes the draft tokens and the
   next position's Markov embeddings (w1 rows of the winners).
 
-The draw given the logits is production's: same noise function per (seed, position, token), same fp32 math, and
+The draw given the logits is production's: same noise function per (step seed, position, token), same fp32 math, and
 the winner is the lowest token among maxima, i.e. what gumbel_sample's two-level argmax returns for any tiling.
 The only numerical change is the bias GEMV's accumulation order (fp32, then the same BF16 rounding), which can move a
 bias by one BF16 ulp. That changes q, not the exactness of the output distribution: the kernel writes exactly the
@@ -25,7 +25,7 @@ from __future__ import annotations
 import torch
 
 from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.sample.gumbel import _DRAFT_NOISE_SALT, _log1p_neg_stable, murmur3_uniform32
+from vllm.v1.worker.gpu.sample.gumbel import _DRAFT_NOISE_SALT, _log1p_neg_stable, murmur3_uniform32, spec_step_seed
 
 BLOCK_ROWS = 128
 NUM_WARPS = 4
@@ -61,7 +61,7 @@ def _sample_column(lf, keys, row_mask, pid, r, num_steps, step, idx_mapping_ptr,
     v = lf
     if temp != 0.0:
         v = v / temp
-        u = murmur3_uniform32(seed, pos + _DRAFT_NOISE_SALT, keys)
+        u = murmur3_uniform32(spec_step_seed(seed, step), pos + _DRAFT_NOISE_SALT, keys)
         v = tl.where(row_mask, v + (-tl.log(-_log1p_neg_stable(u))), float("-inf"))
     value, idx = tl.max(v, axis=0, return_indices=True)
     if KEYS:

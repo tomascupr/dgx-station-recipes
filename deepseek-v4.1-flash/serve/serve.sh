@@ -33,7 +33,7 @@ if [ -f "$CONFIG" ]; then . "$CONFIG"; fi
 : "${DS41_MAXLEN:=524288}"
 : "${DS41_KV:=nvfp4_ds_mla}"
 : "${DS41_SEQS:=32}"
-: "${DS41_OFFLOAD_GB:=120}"
+: "${DS41_OFFLOAD_GB:=0}"
 : "${DS41_OFFLOAD_THRESHOLD:=2}"
 : "${DS41_IMAGE:=$DS41_SUPPORTED_IMAGE}"
 : "${DS41_LOG_LEVEL:=INFO}"
@@ -72,6 +72,9 @@ build_overlay_mounts() {
       OVERLAY_MOUNTS+=(-v "$f:$DS41_PKG/vllm/$rel:ro")
     done < <(find "$dir" -type f -print0 | sort -z)
   done
+  for rel in v1/worker/gpu/sample/gumbel.py v1/worker/gpu/spec_decode/rejection_sampler_utils.py; do
+    OVERLAY_MOUNTS+=(-v "$ROOT/docker/overlay-sampling/vllm/$rel:$DS41_PKG/vllm/$rel:ro")
+  done
 }
 
 check_runtime_files() {
@@ -85,6 +88,9 @@ check_runtime_files() {
   [ -f "$DS41_HOOK_DIR/$DS41_ROWMAP" ] || die "missing rowmap $DS41_HOOK_DIR/$DS41_ROWMAP"
   [ -f "$DS41_HOOK_DIR/fi-tune/$DS41_FI_TUNE_FILE" ] || die "missing tune file $DS41_HOOK_DIR/fi-tune/$DS41_FI_TUNE_FILE"
   [ -d "$DS41_OVERLAY_58132_DIR" ] || die "missing 58132 decoder overlay at $DS41_OVERLAY_58132_DIR"
+  [ -s "$ROOT/docker/overlay-sampling/vllm/v1/worker/gpu/sample/gumbel.py" ] || die "missing step-aware draft sampler"
+  [ -s "$ROOT/docker/overlay-sampling/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py" ] || die "missing step-aware block verification"
+  [ "$DS41_FASTPATH_DIR" -ef "$ROOT/fastpath" ] || die "use this recipe's matched fastpath and libw6mk ABI 5"
   [ -n "$(find "$DS41_OVERLAY_58132_DIR" -type f -print -quit)" ] || die "58132 decoder overlay is empty at $DS41_OVERLAY_58132_DIR"
 }
 

@@ -39,8 +39,8 @@ def lib():
     global _LIB
     if _LIB is None:
         L = ctypes.CDLL(LIB_PATH)
-        if L.w6mk_abi() != 4 or L.w6mk_args_size() != ctypes.sizeof(_Args):
-            raise RuntimeError("libw6mk ABI mismatch")
+        if L.w6mk_abi() != 5 or L.w6mk_args_size() != ctypes.sizeof(_Args):
+            raise RuntimeError("libw6mk ABI mismatch: rebuild the Markov loop with per-step sampling")
         L.w6mk_launch.argtypes = [ctypes.POINTER(_Args), ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         L.w6mk_launch.restype = ctypes.c_int
         L.w6mk_ctas_per_sm.argtypes = [ctypes.c_int]

@@ -1,21 +1,23 @@
-# Building the image is not part of this release
+# Rebuilding the native kernels
 
-The release runs the stock `vllm/vllm-openai:v0.31.0` image.  `ds41 install` pulls it; there is no
-`Dockerfile`, `build.sh`, or image build step.  At launch the recipe mounts the overlays,
-`sitecustomize.py`, `fastpath/`, the hook and rowmaps/tuning files, and b12x from this checkout
-read-only.
+The normal install uses the prebuilt libraries in `fastpath/`. `./ds41 install` pulls the stock
+`vllm/vllm-openai:v0.31.0` image. At startup the launcher mounts the [three overlays](../docker/README.md)
+and the matching code and assets from this checkout read-only.
 
-The prebuilt kernel `.so` files under `fastpath/` are the ones that ship.  Rebuilding them is a
-development task for the kernel owner; it is not required to run the release.  The build runs inside
-the same official image, needs no GPU, and is not byte-reproducible (the compiler embeds source and
-temporary paths), so a rebuild is verified by behaviour, never by hash:
+For development, use a separate checkout on a Linux arm64 host. Run the following from the recipe
+directory. The dry run resolves all source paths locally. The full build uses Docker and the same
+image, requires no GPU and replaces the prebuilt libraries in that checkout.
 
 ```bash
-cd kernels
-./build_all.sh              # writes ../fastpath/*.so; IMAGE=... to build against another image
+DRY_RUN=1 ./kernels/build_all.sh
+./kernels/build_all.sh
 ```
 
-See `../kernels/BUILD-NOTES.md` for the per-kernel mapping and `../fastpath/THIRD_PARTY.md` and
-`../NOTICE` for licences.
+Keep the W4 seam for 4, 6 and 8 rows, the W6 ABI 5 library and both peer protocol v3 libraries
+with their matching Python code. The W5 and W6 samplers also require both files in the
+[sampling overlay](../docker/overlay-sampling/README.md). See the [source map](../kernels/README.md)
+and [build notes](../kernels/BUILD-NOTES.md).
 
-If you need to change the recipe, edit the mounted trees and restart; do not build a serving image.
+The compiler can embed temporary paths, so rebuilt binaries can have different hashes.
+Use the [regression checks](../verify/README.md) and run `./ds41 verify --full` after starting
+both containers from the rebuilt checkout. See [NOTICE](../NOTICE) for third-party provenance.

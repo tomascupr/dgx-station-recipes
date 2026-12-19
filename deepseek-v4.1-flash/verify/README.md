@@ -1,5 +1,47 @@
 # verify
 
+## Studio 1214 checks
+
+Run `python3 -I -B verify/test_suffix_schedule.py` on the host for changes
+between solo and shared batches. The sampling checks and image paths are
+described in [the sampler overlay](../docker/overlay-sampling/README.md).
+
+On the GB300 in the pinned image, run
+`python3 -I -B verify/prefill_buckets.py fastpath/hook/fi-tune/fiset-w6pf-post1-9d3f3438.json`.
+The 164-entry pin preserves all 162 earlier configurations. For the indexer
+at 257 to 512 rows, the original 128 × 128 default tile tied the alternatives,
+so it is now explicit. For stacked draft KV at 3073 to 3584 rows, a 256 × 192
+tile in a 2 × 2 cluster reduced median kernel time at the observed 3310 rows.
+It can be slower at the bottom of that range. The check verifies exact BF16
+output against the original default across five row counts and three seeds
+per projection. It uses synthetic data and does not load the model.
+
+## Offline prompt parity and warm tokenization
+
+Run `python3 -I -B verify/stream_prefix.py /model/tokenizer.json` in the pinned
+image with the recipe mounted. It uses only the CPU and the tokenizer. It compares
+vLLM's full-prefix stream with the bounded stream on both thinking markers,
+stop strings, arbitrary byte sequences, batched updates and output deltas. It
+checks the fallback when the marker is hidden, the decoder is different or the
+prompt does not end at a supported marker. The reported time covers decoder
+construction and the first token. See the [0.23.2 stream implementation](https://github.com/huggingface/tokenizers/blob/v0.23.2/tokenizers/src/tokenizer/mod.rs#L1062-L1099).
+
+From the recipe root, run `uv run --with tokenizers==0.23.2 verify/tokenizer_warm.py "$DS41_MODEL_DIR/tokenizer.json"`.
+This compares the original flat matcher with the grouped matcher using the selected checkpoint's token IDs.
+It checks prompt text, token IDs and attention masks after assistant and tool turns, including Unicode and
+embedded control spellings. Use `--repeats 0` for parity checks alone.
+
+The default benchmark times nine paired next turns on each of three roughly 194k-token histories. One uses
+the project's coding fixture. The others vary how often source code contains `<`, the shared prefix of most
+control spellings. Times cover CPU rendering and tokenization with a warm segment cache. Server admission,
+GPU prefill, network latency and decoding are outside the measurement.
+
+## Server checks
+
+On the Linux host, `bash verify/test_update.sh` from the recipe root checks that
+`./ds41 update` refuses to overwrite a mounted recipe. This test substitutes
+local fixtures for Git and Docker and can run while serving.
+
 `./verify.sh` runs **nine** checks: four preflight checks and five quality/speed checks.
 
 ```bash
@@ -8,12 +50,14 @@
 ./verify.sh --full     # 3 coding runs
 ```
 
-Each check prints PASS/FAIL; the script exits non-zero if any fails.  The preflight is one compatibility
-assertion (image tag + vendored DeepGEMM base hashes), image present (with the 58132 decoder overlay), weights
-complete (48 shards), both GPUs visible, and the boot-log active gate.  The gate requires exactly one
-`DS41_FASTPATH ACTIVE <component>` line for every component, one `W6_MEGAMOE ACTIVE:`, one
-`DS41_FASTPATH peer3: finish folded into MegaMoE`, and one `Loaded N configs` line with **no**
-`No tuned config covers` fallback.  A missing RTX PRO 6000 is a preflight FAIL: `found only the GB300 / Fix:
+Each check prints PASS or FAIL. The script exits nonzero if any check fails. For the six checks in
+the quick start, run `./verify.sh --skip-gsm8k --skip-decode --skip-coding` from this directory.
+
+Preflight checks the image tag, vendored DeepGEMM base hashes, overlay targets, 48 shards, both GPUs
+and the boot log. The log needs at least one `DS41_FASTPATH ACTIVE <component>` line per component,
+`W6_MEGAMOE: JIT include root`, `DS41_FASTPATH peer3: finish folded into MegaMoE`, a
+`Loaded N configs` line and an `A12_INSTALL_MEMORY` pass. The [boot check](preflight.sh)
+rejects missing tuning entries and other fallback markers. A missing RTX PRO 6000 fails with `found only the GB300 / Fix:
 install the RTX PRO 6000 (96 GB); the model does not fit in the GB300 alone.`  The quality/speed checks
 use the same tolerances as the production lane: **80%** of the published decode/coding speed (the default
 util is 0.95 on a dedicated machine, DS41_UTIL_DEFAULT in config/recipe.env; the references used 0.84 beside a co-tenant) and **95%** on GSM8K.
@@ -21,7 +65,7 @@ util is 0.95 on a dedicated machine, DS41_UTIL_DEFAULT in config/recipe.env; the
 | check | reference | pass rule |
 |---|---|---|
 | preflight image | `vllm/vllm-openai:v0.31.0` with v0.31.0 overlay targets | image tag, DeepGEMM base hashes and targets present |
-| preflight boot | one ACTIVE line per component; W6 MegaMoE; peer3 finish fold; no tune fallback | all present |
+| preflight boot | ACTIVE for every component, W6 MegaMoE, peer3 finish fold, FlashInfer configs, A12 memory check | all present and no fallback |
 | preflight weights | 48 shards | all 48 present |
 | preflight GPUs | GB300 + RTX PRO 6000 | both visible |
 | tool call | PASS | parsed `get_weather` with Denver |

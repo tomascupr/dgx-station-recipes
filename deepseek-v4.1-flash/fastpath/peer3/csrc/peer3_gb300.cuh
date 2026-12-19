@@ -55,7 +55,7 @@ __device__ __forceinline__ uint64_t split_routes(const IdT* ids, const int* row_
 // counts the call's distinct hot experts for the sidecar's statistics. Calls without it are counted as unknown.
 template <typename IdT>
 __device__ __forceinline__ void post_route_ids(char* seg, uint32_t tag, int t, const IdT* ids_row, int lane) {
-  char* rec = seg + kOffRec + uint64_t(t) * kRecBytes;
+  char* rec = seg + rec_off(t);
   if (lane < kTopk) reinterpret_cast<int16_t*>(rec + kRecGids)[lane] = int16_t(ids_row[lane]);
   if (lane == kTopk) *reinterpret_cast<uint16_t*>(rec + kRecGidsTag) = uint16_t(tag);
 }
@@ -79,8 +79,8 @@ __device__ __forceinline__ bool any_cold(uint64_t ids48) {
 
 // Quantize 32-value block b of the token's bf16 row to MXFP8 into the segment (the route_send2 recipe).
 __device__ __forceinline__ void quant_block(char* seg, int t, const __nv_bfloat16* x_row, int b) {
-  uint8_t* xq = reinterpret_cast<uint8_t*>(seg + kOffXq) + uint64_t(t) * kHidden;
-  uint8_t* xs = reinterpret_cast<uint8_t*>(seg + kOffXs) + uint64_t(t) * kScalesPerRow;
+  uint8_t* xq = reinterpret_cast<uint8_t*>(seg + xq_off(t));
+  uint8_t* xs = reinterpret_cast<uint8_t*>(seg + xs_off(t));
   {
     {
       const uint4* src = reinterpret_cast<const uint4*>(x_row + b * 32);
@@ -121,7 +121,7 @@ __device__ __forceinline__ void quant_block(char* seg, int t, const __nv_bfloat1
 // publishes word0 with a system-scope release. `seg` is the device view of the host segment. For W8's route stage.
 __device__ __forceinline__ void send_token_warp(char* seg, uint32_t tag, int t, uint64_t ids48, const float* w,
                                                 const __nv_bfloat16* x_row, int lane) {
-  char* rec = seg + kOffRec + uint64_t(t) * kRecBytes;
+  char* rec = seg + rec_off(t);
   if (any_cold(ids48)) {
     if (lane < kTopk) reinterpret_cast<float*>(rec + 8)[lane] = w[lane];
     for (int b = lane; b < kScalesPerRow; b += 32) quant_block(seg, t, x_row, b);
@@ -135,7 +135,7 @@ __device__ __forceinline__ void send_token_warp(char* seg, uint32_t tag, int t, 
 // One CTA (>= kScalesPerRow threads) per token: one 32-value block per thread, then thread 0 publishes.
 __device__ __forceinline__ void send_token_cta(char* seg, uint32_t tag, int t, uint64_t ids48, const float* w,
                                                const __nv_bfloat16* x_row) {
-  char* rec = seg + kOffRec + uint64_t(t) * kRecBytes;
+  char* rec = seg + rec_off(t);
   if (any_cold(ids48)) {
     if (threadIdx.x < kTopk) reinterpret_cast<float*>(rec + 8)[threadIdx.x] = w[threadIdx.x];
     if (threadIdx.x < kScalesPerRow) quant_block(seg, t, x_row, threadIdx.x);
@@ -185,7 +185,7 @@ __device__ __forceinline__ uint4 add_bf16x8(uint4 yv, const uint4 o) {
 // thread issues all its host reads before using any, so the row costs one host round trip per kAddBatch chunks.
 constexpr int kAddBatch = 4;
 __device__ __forceinline__ void add_row(__nv_bfloat16* y_row, const char* seg, int t) {
-  const char* out = seg + kOffOut + uint64_t(t) * kHidden * 2;
+  const char* out = seg + out_off(t);
   uint4* y4 = reinterpret_cast<uint4*>(y_row);
   for (int c0 = threadIdx.x; c0 < kHidden / 8; c0 += kAddBatch * blockDim.x) {
     uint4 o[kAddBatch];

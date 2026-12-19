@@ -116,7 +116,7 @@ class Peer3Server:
                 bytearray(rec), dtype=torch.uint8)
         self.layers = table.to(dev)
         self.work = torch.zeros(self.r.WORK_BYTES, dtype=torch.uint8, device=dev)
-        self.xstage = torch.zeros(64 * H, dtype=torch.bfloat16, device=dev)
+        self.xstage = torch.zeros(self.r.MAX_TOKENS * (H + H // 32), dtype=torch.uint8, device=dev)
         self.part1 = torch.zeros(self.r.PART1_FLOATS, dtype=torch.float32, device=dev)
         self.part2 = torch.zeros(self.r.PART2_FLOATS, dtype=torch.float32, device=dev)
         self.inter = torch.zeros(self.r.MAX_PAIRS * I, dtype=torch.uint8, device=dev)

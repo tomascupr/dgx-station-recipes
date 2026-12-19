@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # libw4boundary.so: W4 mHC boundaries, router, MegaMoE seam.  Plain C ABI, no torch.
-# lib_seam_quant_cs16.so: the seam variant quant_producer launches at T 6/8 (cluster 16, gsize 1); it also writes
+# lib_seam_quant_cs16.so: the seam variant quant_producer launches at T 4/6/8 (cluster 16, gsize 1). It also writes
 # the next attention input as MXFP8.  seam-quant/include/w4/seam.cuh replaces include/w4/seam.cuh for this build only
 # (its 4-lane reductions use the active mask: inactive lanes skip the last chunk).
 set -euo pipefail

@@ -5,9 +5,11 @@ you, you can find out whether it is physics, a policy choice, or a bug.
 
 ## 1. The box, and why the weights are split
 
-The checkpoint is DeepSeek-V4.1-Flash-1017: **MXFP4 routed experts, FP8 dense weights, FP8 Engram tables held in
-host memory, and an NVFP4 compressed KV cache** (`nvfp4_ds_mla`: an MXFP8 sliding window plus the NVFP4
-compressed store). A decode step has to read a lot of bytes. At one stream:
+The installer downloads DeepSeek-V4.1-Flash-1017 by default. The recipe uses **MXFP4 routed experts,
+FP8 dense weights, FP8 Engram tables held in host memory, and an NVFP4 compressed KV cache**
+(`nvfp4_ds_mla` combines an MXFP8 sliding window with the NVFP4 compressed store).
+The byte estimates below describe the original 1017 single-stream run. The separate
+[1214 comparison](CACHED-TOOLS.md) measures cached coding sessions.
 
 | what | per step |
 |---|---|
@@ -24,8 +26,8 @@ adds 0.355 TB/s over NVLink-C2C. Neither is fast enough to hold the model, but b
 slice of the bytes — and that is the whole design: **one GB300 that streams most of the model, one RTX that
 streams the cold tail, and a host that holds what neither GPU can afford to keep.**
 
-The step is not latency-bound by physics. At the shipped recipe the GB300's HBM is busy roughly half the step;
-the other half is the latency-bound dense chain (attention, projections, the seam, the router) plus the fixed
+In the original measurements the GB300's HBM was busy for roughly half the step.
+The other half was the latency-bound dense chain (attention, projections, the seam, the router) plus the fixed
 cost of the MoE kernel. That gap is what the fast paths attack.
 
 ## 2. The peer tier
@@ -44,9 +46,10 @@ The RTX is a second memory system working in parallel, not a slow fallback: its 
 experts while the GB300 streams the hot ones. Moving more experts onto the GB300 therefore does not make a step
 faster; a 285-hot rowmap measured 1-2 % slower than the shipped 255 (2026-10-28, same session).
 
-The tier is armed by the `peer3` component for MoE calls with up to 64 tokens; above that it steps aside. The RTX
-is not optional: the GB300 loads 198.6 GiB of the checkpoint and has 252 GiB, so the ~87 GiB of cold experts have
-to live on the sidecar. `./ds41 install` refuses to continue without it.
+The [peer3 protocol](../fastpath/peer3/README.md) handles MoE calls of up to **128 tokens**.
+For up to 64 tokens, the GB300 can fold the final cold-row addition into MegaMoE. Calls of 65–128
+tokens use a separate finish kernel. Larger calls still use the same RTX sidecar via the v2 b12x path.
+These limits count rows in one MoE call, independent of the total context length.
 
 ## 3. The fast-path layer
 
@@ -66,30 +69,26 @@ The list is ordered — order matters where one component wraps another (for exa
 be applied *before* the boundary component, so that the boundary's fused head sits outside it). The release ships
 exactly one list (`config/recipe.env`); there is no stock switch and no per-component switch.
 
-Two rules every component in this repo follows:
-
-* **Bit-identical where it claims to be, explicit where it is not.** A component that replaces a kernel either
-  produces the same bits as the kernel it replaces (and says so in its source), or it changes numerics *by design*
-  and is listed as such below. A numeric change is a decision with a quality check behind it, never an accident —
-  and the stack as a whole is therefore **not** bit-identical to stock vLLM.
-* **It can be turned off alone.** No component depends on another being on, except where the ordering above
-  requires it.
+**Keep matched components together.** The two [sampling overlay files](../docker/overlay-sampling/README.md),
+W5 draft sampling, W6 host code and `libw6mk.so` (ABI 5) must use the same per-step seed rule.
+The two peer libraries must also speak the same version of the shared-memory protocol.
+The table below identifies which kernels claim bitwise equality with their reference implementations.
 
 ### What each component does
 
 | component | what it does | state | numerics |
 |---|---|---|---|
-| `peer3` | GB300 side of peer tier v3: hot/cold expert split for MoE calls ≤ 64 tokens | on by default | changes numerics |
+| `peer3` | GB300 side of the hot/cold expert split for MoE calls of up to 128 tokens | on by default | changes numerics |
 | `megamoe` | scheduling-only fork of DeepGEMM's FP8×FP4 MegaMoE kernel (shared-early pipeline: the shared expert's weights load before the kernel's dependency wait) | on by default | bit-identical tile math |
 | `fastload` | boot-time read filter: skip the drafter's non-mtp tensors before reading them | on by default | bit-identical |
 | `coldskip` | boot-time read filter: skip the rowmap's cold-expert tensors (computed on the RTX) before reading them | on by default | bit-identical |
-| `tail_markov_fused` | DSpark's whole sequential Markov loop in one launch | on by default | bit-identical |
+| `tail_markov_fused` | W6 runs the Markov loop in one launch for one request. W5 handles shared batches. | on by default | draft sampling |
 | `tail_swa_meta` | one kernel per sliding-window metadata build for decode batches | on by default | bit-identical |
 | `tail_dflash_prep` | the drafter's input preparation for every draft KV group in one launch | on by default | bit-identical |
 | `tail_ctxkv` | the drafter's context-KV projection (3 draft layers) as one quantize + one GEMM | on by default | — |
 | `tail_replay_skip` | skip the per-step replay upload when the device already holds the values | on by default | — |
 | `tail_embed` | next step's input embeddings as one gather straight into the graph's input buffer | on by default | bit-identical |
-| `tail_drafthead_mxfp8` | the drafter's draft-head GEMM in MXFP8 | on by default | changes numerics |
+| `tail_drafthead_mxfp8` | historical component name for the full-vocabulary draft head with MXFP4 weights and MXFP8 activations. The target head stays BF16. | on by default | changes draft logits |
 | `tail_draft_embed` | the drafter's 6-launch input glue (cast, gather, 3 mask compares, hc expand) as one kernel | on by default | bit-identical |
 | `attn` | DeepSeek-V4.1 decode attention on a bitwise-parallel kernel | on by default | bit-identical |
 | `preattn` | the pre-attention chain: QKV, candidate keys, indexer, compression (four sub-components) | on by default | bit-identical |
@@ -101,7 +100,7 @@ Two rules every component in this repo follows:
 | `tail_proj_side` | DSpark's target-hidden projection on a side stream | on by default | — |
 | `lowb_aux` | attention side projections on the CuTe DSL low-latency BF16 path for small row counts | on by default | changes numerics |
 | `engram_side` | the Engram layers' KV GEMM on the prefetch stream, joined when attention needs it | on by default | bit-identical |
-| `quant_producer` | at T = 6 / 8 (one request) the layer-end seam also writes the next attention input as MXFP8, so the wq_a GEMM skips its own quantize launch | on by default | bit-identical (stock rounding, scale and packing) |
+| `quant_producer` | at T = 4, 6 or 8 (one request) the layer-end seam also writes the next attention input as MXFP8, so the wq_a GEMM skips its own quantize launch | on by default | bit-identical (stock rounding, scale and packing) |
 | `a12_retire` | MegaMoE scale factors copied once at load into compressible device memory (byte equality checked), originals released before capture | on by default | bit-identical |
 | `a12_memory_guard` | after capture, refuse to serve unless free memory covers the measured runtime peak + `DS41_GPU_RESERVE_MIB` + 150 MiB | on by default | — (startup check) |
 
@@ -112,37 +111,42 @@ check.
 ### Which parts are bit-identical
 
 The source asserts bit-equality with the kernel it replaces for: `attn`, the four `preattn` components, `boundary`,
-`tail_markov_fused`, `tail_swa_meta`, `tail_dflash_prep`, `tail_embed`, `tail_draft_embed`, `engram_side`,
+`tail_swa_meta`, `tail_dflash_prep`, `tail_embed`, `tail_draft_embed`, `engram_side`,
 `quant_producer`, `a12_retire` (a byte-identical copy), `fastload` and `coldskip` (read filters) and `megamoe`
 (scheduling only, no arithmetic change).
 
 These change numerics by design: `w8oproj` (o_proj in MXFP8; sparse and drafter layers use a deterministic 2-part
 split-K), `lowb_aux` (a different K summation order, closer to
-fp64 for the score), `tail_drafthead_mxfp8` (quantized draft head) and `peer3` (the sidecar path accumulates in
-bf16 with unordered atomics — 0.9 % rms between replays at M ≥ 2). `suffix`, `ds41_sampling` and `ds41_stop` are
-policy, not numerics.
+fp64 for the score), the quantized draft head and the Markov bias reduction. The v3 sidecar adds cold
+slots in top-k order in FP32. The older b12x path can vary between replays because it uses unordered
+BF16 atomics. The [peer measurements](../fastpath/peer3/README.md) distinguish those two paths.
 
 Measured 2026-10-23 with speculation off and identical batch shapes, stock and fast-path outputs diverge from token
 0/4/9 on the fixed prompt set. That is expected, and it is why quality is validated by GSM8K-200, the needle test
 and the tool call rather than by bit-equality.
 
-## 4. Dynamic draft length and the nested DSpark block
+## 4. Draft length, verification and long prompts
 
-DSpark drafts several tokens ahead, then the target model verifies them in one pass. Two parts of the design
-matter:
+DSpark proposes tokens and the target verifies them together. For a single request, the chooser uses
+recent step times and acceptance history to select **3, 5 or 7 drafts**. With the anchor token these
+become 4, 6 or 8 rows. A matching copied suffix can use up to 31 drafts. The scheduler checks that
+the copy flag belongs to the current request and slot before widening a step.
 
-* **Nested block (5 rows).** The draft block is nested so that rows 0..4 of a 7-row block only ever see
-  the first 5 block tokens. That makes the first 5 drafts of a 7-row block *identical* to the drafts a 5-row
-  block would produce — which is what makes the dynamic length legal.
-* **Dynamic length (5 or 7 tokens).** Per request, each step drafts either 5 or 7 tokens. The
-  chooser measures the step cost of each width online and picks the better one; it explores the long width
-  periodically so a bad estimate cannot lock it out. Because of the nested block, a 5-token step's drafts are the
-  same drafts the 7-token block would have produced, so the verifier's pairs stay consistent and the sampled
-  distribution is unchanged.
+For 2–8 requests the draft cap is 5 per request. For 9–32 it is 3. When a batch shrinks, the scheduler
+also respects how many drafts the preceding step produced and how many placeholders the request has.
+The drafter's CUDA graph lookup groups candidates by uniform token count.
 
-Why bother: a 7-token step costs about 1 ms more than a 5-token step, and it only pays when the extra two drafts
-are likely to be accepted. On reasoning traffic the acceptance tail is thin, so the chooser spends most steps at
-5 and still takes 7 when the content rewards it.
+Block verification can revisit the same output position in a later round. The sampling overlay and
+the draft kernels mix the step index into the seed so that distinct steps at that position use
+different draws. The verifier reads the logits used for the proposal. This correction can change
+fixed-seed output. The [sampling checks](../docker/overlay-sampling/README.md) cover the draw
+distribution and agreement between the fused draft kernels and the patched vLLM sampler.
+
+Two CPU optimizations target long tool sessions. The frontend groups control-token spellings by
+prefix when matching cached prompt segments. For a prompt of at least 512 tokens ending in a visible
+`<think>` or `</think>` token, the supported ByteLevel decoder can start its output stream from that
+marker. Other inputs keep the full prefix. The engine still receives the full prompt and accounts
+for every input token. See the [offline parity checks](../verify/README.md).
 
 ## 5. The MegaMoE fork
 
@@ -171,25 +175,27 @@ Everything below lives in `~/.ds41/config.env` and has a commented default. You 
 | `DS41_MAXLEN` | 524288 | maximum context length |
 | `DS41_KV` | `nvfp4_ds_mla` | KV-cache format |
 | `DS41_SEQS` | 32 | maximum concurrent sequences |
-| `DS41_OFFLOAD_GB` | 120 | host KV overflow in GB |
+| `DS41_OFFLOAD_GB` | 0 | host KV overflow in GB, disabled by default |
 | `DS41_MODEL_DIR` | `~/.ds41/models/DeepSeek-V4.1-Flash-1017` | checkpoint path; install skips the download if it is complete |
 | `DS41_LOG_LEVEL` | `INFO` | container log level |
 
 `config/ds41.env.example` is the complete list, with a comment on every entry.
 
+Earlier installs used 120 GB of host KV overflow. `ds41 install` preserves existing configurations,
+so check `DS41_OFFLOAD_GB` when comparing runs. The Engram tables stay in host memory either way.
+
 Three things are **fixed release constants**, not knobs, and live in `config/recipe.env`: the fast-path component
 list (`DS41_FASTPATH_COMPONENTS`), the MegaMoE rowmap (`rowmap-mix-v1-h255.json`) and the pinned FlashInfer tune
-file (`fiset-w6pf-post1-c7483c4a.json`). The same file holds the default utilisation (`DS41_UTIL_DEFAULT`), which
+file (`fiset-w6pf-post1-9d3f3438.json`). The same file holds the default utilisation (`DS41_UTIL_DEFAULT`), which
 the operator config may override. The release ships exactly one recipe; there is no no-spec or A/B arm.
 
 ## 7. Where the time goes
 
-Per decode step at 6 tokens (one stream, ~8.1 ms):
+The original 1017 profile measured about 8.1 ms for a six-row decode step with one stream.
 
 * MoE layers (40 of them, MegaMoE each): the largest single block.
 * The dense chain: attention, the projections, the seam, the router, the LM head.
 * The drafter: ~0.6 ms of graph work, of which the Markov loop and the draft-head GEMM dominate.
 
-`THEORETICAL-MAX.md`-style accounting says the floor for this box is ~3.6 ms per step. The shipped recipe is at
-~8 ms. The gap is the dense chain's latency and the MoE kernel's fixed cost, which is why the remaining wins in
-this repo are all small and local.
+The bandwidth estimate in section 1 gives a floor of about 3.6 ms per step. The dense chain's latency
+and the MoE kernel's fixed cost account for much of the remaining time.

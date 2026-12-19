@@ -64,6 +64,7 @@ def main() -> None:
             raise SystemExit("rtx server never became ready")
         time.sleep(0.05)
     seg = peer3_seg.Segment(a.seg, g.SEG_BYTES, dev, create=False, zero_header=False)
+    assert seg.u64(g.OFF_VERSION) == g.PROTO_VERSION, "peer3 protocol mismatch"
     stream = torch.cuda.Stream()
     cyc = lambda us: max(1, int(us * a.clock_mhz))  # noqa: E731
     print(f"real-routing replay, window W = {wa} + {wb} D_hot us, dense chain {a.dense_us} us, {a.experts} resident "

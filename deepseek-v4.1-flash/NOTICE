@@ -42,8 +42,7 @@ they have one.
 ### vLLM
 
 **vLLM** is **Apache-2.0** and is the serving engine underneath everything.
-We pin the nightly image
-`vllm/vllm-openai:nightly-af7f9488c2210d67e1033ecdc845b087ee7fe92b`.
+The launcher uses the official `vllm/vllm-openai:v0.31.0` image.
 
 The `overlay-58132/` patch is vLLM pull request
 [#58132](https://github.com/vllm-project/vllm/pull/58132), restricted to its
@@ -52,9 +51,16 @@ files and the checkpoint's own encoder; the files that carry
 `SPDX-License-Identifier: Apache-2.0` remain Apache-2.0. The fastpath hooks
 that patch vLLM classes are our original code unless a header says otherwise.
 
+The `docker/overlay-sampling/` backport modifies vLLM 0.31.0's Gumbel sampler
+and rejection sampler. It incorporates the per-step seed change from
+[#61161](https://github.com/vllm-project/vllm/pull/61161) and the adaptive
+verification guard from [#60945](https://github.com/vllm-project/vllm/pull/60945).
+`verify/step_seed.py` adapts the multi-round sampling test from #61161.
+These vLLM files and the adapted test retain their Apache-2.0 notices.
+
 Thank you to the vLLM team, especially the DeepSeek-V4.1 model, speculative
 decoding and frontend maintainers, and to the authors and reviewers of
-#58132. Their engine made this recipe possible.
+#58132, #61161 and #60945. Their engine made this recipe possible.
 
 ### local-inference-lab
 
@@ -81,11 +87,10 @@ The standalone upstream is
 `2cc7f66aaef76a9c7cbb660a1efb865cf3f26c88`; the same code now lives in
 FlashInfer. b12x is **Apache-2.0**, with one BSD-3-Clause file
 (`b12x/_lib/dense_gemm.py`, NVIDIA copyright) and other files carrying their
-own notices. A **subset** of that upstream tree is vendored under
-`docker/b12x/` for the image build: every copied file matches the pinned
-commit (a byte-for-byte diff is clean), 159 upstream-only paths are not
-shipped, and there are no local modifications. Its `LICENSE` and the
-BSD-3-Clause notice must travel with it. If you rebuild the image, pin the
+own notices. The RTX sidecar mounts a subset of that upstream tree from
+`docker/b12x/` at runtime. The original snapshot matched the pinned commit
+byte for byte and excluded 159 upstream-only paths. Its `LICENSE` and the
+BSD-3-Clause notice must travel with it. If you refresh the snapshot, pin the
 full commit and keep the snapshot's licence files.
 
 ### DeepGEMM
@@ -143,20 +148,21 @@ bench's. Thank you.
 | Path | What it is | Licence / notice |
 |---|---|---|
 | `ds41`, `config/`, `serve/`, `scripts/` | CLI, config example, launcher and helper scripts | MIT (ours) |
-| `tools/fitune/` | FlashInfer tune-file generator, bitwise gate and helpers | MIT (ours); generated tune files are Apache-2.0 (original-el8 fi-tune data) |
 | `tools/profiling/` | CPU-only trace/timeline analysis helpers | MIT (ours) |
 | `fastpath/*.py`, `fastpath/peer3/`, `fastpath/w1attn/`, `fastpath/w3preattn/`, `fastpath/*.so` | our fastpath components and prebuilt kernels | MIT (ours), except files with a third-party header |
 | `fastpath/megamoe_fork/` | DeepGEMM scheduling fork; two modified headers | MIT (DeepGEMM); SPDX + copyright added; CUTLASS BSD-3-Clause where present |
 | `fastpath/peer3/csrc/` | our peer-tier kernels | MIT (ours) |
 | `fastpath/hook/` | original-el8 MegaMoE peer hook; includes `LICENSE`/`SOURCE` | Apache-2.0 |
-| `kernels/` | our standalone kernel sources (peer3, W1/W3, W4/W6/W8) | MIT (ours), except files with a third-party header |
+| `kernels/` | standalone W1/W3, W4/W6/W8 sources and build scripts, including the peer3 build script | MIT (ours), except files with a third-party header |
 | `docker/README.md` | stock-image launch notes | MIT (ours) |
 | `docker/overlay-58132/` | vLLM #58132 runtime patch | Apache-2.0 (vLLM) |
+| `docker/overlay-sampling/vllm/`, `docker/overlay-sampling/vllm-0.31.0.diff` | vLLM sampler backports from #61161 and #60945 | Apache-2.0 (vLLM) |
 | `docker/overlay-1017/vllm/` | vLLM frontend files | Apache-2.0 (vLLM); encoder file follows DeepSeek's release |
 | `docker/overlay-1017/vllm/tokenizers/deepseek_v41_encoding.py` | checkpoint encoder, plus `xhigh` alias | MIT (checkpoint `LICENSE`) |
 | `docker/b12x/` | vendored subset of `local-inference-lab/b12x@2cc7f66a` | Apache-2.0; `_lib/dense_gemm.py` BSD-3-Clause; no local modifications |
-| `fastpath/hook/rowmap-*.json`, `fastpath/hook/fi-tune/*.json` | original-el8 rowmaps/tuning files | Apache-2.0 |
-| `verify/*.py`, `verify/verify.sh`, `verify/README.md` | verification code and docs | MIT (ours) |
+| `fastpath/hook/rowmap-*.json`, `fastpath/hook/fi-tune/*.json` | original-el8 rowmaps and tuning data, including the locally extended FlashInfer configuration | Apache-2.0 |
+| `verify/step_seed.py` | GPU sampler regression adapted from vLLM #61161 | Apache-2.0 (vLLM) |
+| `verify/*.py`, `verify/verify.sh`, `verify/README.md` | verification code and docs except the adapted sampler regression | MIT (ours), except files with a third-party header |
 | `verify/data/` | GSM8K test file and its `LICENSE.ronanlabs`/`SOURCE.ronanlabs` | harness Apache-2.0; questions MIT |
 | `verify/data/fixed_prompt.txt` | BRRR's coding task, repeated ten times; `LICENSE.brrr`/`SOURCE.brrr` | Apache-2.0 (Fraser Price, BRRR) |
 | `fastpath/THIRD_PARTY.md` | third-party notice maintained with the fastpath tree | MIT for our text; third-party notices as listed |

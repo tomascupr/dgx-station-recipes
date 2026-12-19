@@ -152,7 +152,7 @@ struct alignas(128) Smem {
   uint8_t rows[kMaxTokens];
   int16_t slot_of[kMaxExperts];
   uint16_t count[kMaxExperts];
-  uint32_t tag, flag, n_exp, n_pairs, ks1, ks2, n_rows;
+  uint32_t tag, T, flag, n_exp, n_pairs, ks1, ks2, n_rows;
   uint32_t hot_bits[kNumExperts / 32];  // statistics: distinct hot experts of the call (CTA 0)
   uint32_t cbits[kExpWords];            // the call's distinct cold experts (plan_experts)
 };
@@ -504,7 +504,6 @@ __device__ __forceinline__ void fc2_finalize(const RtxParams& p, const Smem& sm,
   RtxWork* W = p.work;
   mark(W, kEvFinStart);
   const int c = threadIdx.x;
-  __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(p.seg + kOffOut);
   const int n_rows = int(sm.n_rows);
   for (int r = 0; r < n_rows; ++r) {
     const int t = sm.rows[r];
@@ -523,10 +522,12 @@ __device__ __forceinline__ void fc2_finalize(const RtxParams& p, const Smem& sm,
         if (q < ks2) a = __fadd_rn(a, v[q]);
       s = __fadd_rn(s, __bfloat162float(__float2bfloat16_rn(a)));
     }
-    out[size_t(t) * kHidden + nt * 256 + c] = __float2bfloat16_rn(s);
+    __nv_bfloat16* out_row = reinterpret_cast<__nv_bfloat16*>(p.seg + out_off(t));
+    out_row[nt * 256 + c] = __float2bfloat16_rn(s);
   }
   __syncthreads();
   if (threadIdx.x == 0) {
+    if (nt == 0 && sm.T > kBaseTokens) *reinterpret_cast<volatile uint64_t*>(p.seg + kOffRec + kRecExtT) = 0ull;
     // The system fence flushes the CTA's rows (cumulative over the barrier) before the arrival; done is then a plain
     // system-scope store (a release would be a second fence on the call's critical path).
     fence_sys();
@@ -612,8 +613,10 @@ __device__ __forceinline__ void stage_rows(const RtxParams& p, const uint8_t* ro
       const int i = i0 + j * nst * int(blockDim.x);
       if (i >= n) break;
       const int r = i / kRowChunks, c = i % kRowChunks, t = rows[r];
-      v[j] = c < kHidden / 16 ? ld_volatile_v4(p.seg + kOffXq + size_t(t) * kHidden + c * 16)
-                              : ld_volatile_v4(p.seg + kOffXs + size_t(t) * kScalesPerRow + (c - kHidden / 16) * 16);
+      const char* seg_t = p.seg + uint64_t(t >> 6) * kOffHiDelta;
+      const int tl = t & 63;
+      v[j] = c < kHidden / 16 ? ld_volatile_v4(seg_t + kOffXq + size_t(tl) * kHidden + c * 16)
+                              : ld_volatile_v4(seg_t + kOffXs + size_t(tl) * kScalesPerRow + (c - kHidden / 16) * 16);
     }
 #pragma unroll
     for (int j = 0; j < kStageInFlight; ++j) {
@@ -646,7 +649,7 @@ __device__ __forceinline__ void post_stats(const RtxParams& p, Smem& sm, uint32_
   __syncwarp();
   bool known = true;
   for (int t = lane; t < T; t += 32) {
-    const uint4 g = ld_volatile_v4(p.seg + kOffRec + size_t(t) * kRecBytes + kRecGids);
+    const uint4 g = ld_volatile_v4(p.seg + rec_off(t) + kRecGids);
     if ((g.w & 0xFFFFu) != tag) {
       known = false;
       continue;
@@ -666,7 +669,7 @@ __device__ __forceinline__ void post_stats(const RtxParams& p, Smem& sm, uint32_
     const uint32_t seq = ++W->stat_seq;
     char* rec = p.seg + kOffStatRing + size_t(seq % kStatRing) * kStatRecBytes;
     const uint64_t busy = timed ? globaltimer() - W->call0 : 0;
-    *reinterpret_cast<uint32_t*>(rec + 8) = tag;
+    *reinterpret_cast<uint32_t*>(rec + 8) = (uint32_t(T) << 16) | (tag & 0xFFFFu);
     *reinterpret_cast<uint32_t*>(rec + 12) = uint32_t(n_rows) | (uint32_t(n_pairs) << 16);
     *reinterpret_cast<uint32_t*>(rec + 16) = uint32_t(n_exp) | (uint32_t(known ? n_hot : 0xFFFF) << 16);
     *reinterpret_cast<uint32_t*>(rec + 20) = uint32_t(busy > 0xFFFFFFFFull ? 0xFFFFFFFFull : busy);
@@ -933,13 +936,13 @@ __device__ void plan_pairs(Smem& sm, int T) {
 // ---------------------------------------------------------------------------------------------------------------
 constexpr uint64_t kIds48 = 0xFFFFFFFFFFFFull;
 // CTA 0, all threads: every copy's header and all kMaxTokens slot words (slots >= T carry no cold pick).
-__device__ __forceinline__ void publish_call(RtxWork* W, const Smem& sm, uint32_t seq, uint32_t tag) {
-  const int T = int(tag_tokens(tag));
+__device__ __forceinline__ void publish_call(RtxWork* W, const Smem& sm, uint32_t seq, uint32_t tag, int T) {
   const uint64_t s16 = uint64_t(seq & 0xFFFFu) << 48;
+  const uint64_t hdr = (uint64_t(seq) << 32) | (uint64_t(uint32_t(T)) << 16) | (tag & 0xFFFFu);
   constexpr int kWords = 1 + kMaxTokens;
   for (int i = threadIdx.x; i < kCallCopies * kWords; i += blockDim.x) {
     const int c = i / kWords, w = i % kWords;
-    const uint64_t v = w == 0 ? (uint64_t(seq) << 32 | tag) : s16 | ((w - 1 < T ? sm.ids[w - 1] : ~0ull) & kIds48);
+    const uint64_t v = w == 0 ? hdr : s16 | ((w - 1 < T ? sm.ids[w - 1] : ~0ull) & kIds48);
     st_relaxed_gpu_u64(&W->call[c][w], v);
   }
 }
@@ -998,16 +1001,21 @@ __device__ __forceinline__ void read_call(const RtxParams& p, Smem& sm, uint32_t
         if (lane == 0) sm.flag = 1;
         return;
       }
-      const int T = int(tag_tokens(tag));
+      const int T = int((uint32_t(h) >> 16) & 0xFFFFu);
       uint64_t s0 = __shfl_down_sync(0xffffffffu, a, 1);  // slot lane = word lane + 1
       if (lane >= 15 && lane < T) s0 = ld_relaxed_gpu_u64(blk + 1 + lane);
-      const uint64_t s1 = lane + 32 < T ? ld_relaxed_gpu_u64(blk + 33 + lane) : 0ull;
-      const bool ok = (lane >= T || word0_tag(s0) == want16) && (lane + 32 >= T || word0_tag(s1) == want16);
+      bool ok = (lane >= T || word0_tag(s0) == want16);
+      if (lane < T) sm.ids[lane] = s0;
+      for (int base = 32; base < T; base += 32) {
+        const int t = base + lane;
+        const uint64_t s = t < T ? ld_relaxed_gpu_u64(blk + 1 + t) : 0ull;
+        ok = ok && (t >= T || word0_tag(s) == want16);
+        if (t < T) sm.ids[t] = s;
+      }
       if (__all_sync(0xffffffffu, ok)) {
-        if (lane < T) sm.ids[lane] = s0;
-        if (lane + 32 < T) sm.ids[lane + 32] = s1;
         if (lane == 0) {
           sm.tag = tag;
+          sm.T = uint32_t(T);
           sm.flag = 0;
         }
         return;
@@ -1050,11 +1058,11 @@ __global__ void __launch_bounds__(kThreads, 1) rtx_persistent_kernel(RtxParams p
         const uint32_t last = W->last_tag;
         const uint64_t idle0 = globaltimer();
         uint32_t tag = 0, exit_now = 0;
+        int call_T = 0;
         int n = 0;
-        uint64_t w0, w1;
         for (;;) {
-          w0 = ld_acquire_sys_u64(p.seg + kOffRec + size_t(lane) * kRecBytes);
-          w1 = ld_acquire_sys_u64(p.seg + kOffRec + size_t(lane + 32) * kRecBytes);
+          const uint64_t w0 = ld_acquire_sys_u64(p.seg + kOffRec + size_t(lane) * kRecBytes);
+          const uint64_t w1 = ld_acquire_sys_u64(p.seg + kOffRec + size_t(lane + 32) * kRecBytes);
           if (p.hint_k > 0) {  // the GB300's prefetch hint: forward a new one to every copy of the call block
             uint64_t hw = 0;
             if (lane == 0) asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(hw) : "l"(p.seg + kOffHint));
@@ -1066,10 +1074,28 @@ __global__ void __launch_bounds__(kThreads, 1) rtx_persistent_kernel(RtxParams p
           }
           const uint32_t t0 = word0_tag(__shfl_sync(0xffffffffu, w0, 0));
           if (t0 != 0 && t0 != last) {
-            const int T = int(tag_tokens(t0));
-            const bool ok = (lane >= T || word0_tag(w0) == t0) && (lane + 32 >= T || word0_tag(w1) == t0);
+            int T = int(tag_tokens(t0));
+            uint64_t ext = 0;
+            if (lane == 0) asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(ext) : "l"(p.seg + kOffRec + kRecExtT));
+            ext = __shfl_sync(0xffffffffu, ext, 0);
+            if (uint32_t(ext >> 32) == t0) {
+              const int eT = int(ext & 0xFFFFu);
+              if (eT >= 1 && eT <= kMaxTokens) T = eT;
+            }
+            bool ok = (lane >= T || word0_tag(w0) == t0) && (lane + 32 >= T || word0_tag(w1) == t0);
+            if (T > 64) {
+              for (int base = 64; base < T; base += 32) {
+                const int t = base + lane;
+                const uint64_t wx = t < T ? ld_acquire_sys_u64(p.seg + kOffRec2 + size_t(t - 64) * kRecBytes) : 0ull;
+                ok = ok && (t >= T || word0_tag(wx) == t0);
+                if (t < T) sm.ids[t] = wx;
+              }
+            }
             if (__all_sync(0xffffffffu, ok)) {
+              if (lane < T) sm.ids[lane] = w0;
+              if (lane + 32 < T) sm.ids[lane + 32] = w1;
               tag = t0;
+              call_T = T;
               break;
             }
           }
@@ -1086,17 +1112,20 @@ __global__ void __launch_bounds__(kThreads, 1) rtx_persistent_kernel(RtxParams p
         }
         bool cold = false;
         if (!exit_now) {
-          const int T = int(tag_tokens(tag));
-          if (lane < T) sm.ids[lane] = w0;
-          if (lane + 32 < T) sm.ids[lane + 32] = w1;
+          const int T = call_T;
+          for (int base = 0; base < T; base += 32) {
+            const int t = base + lane;
+            if (t < T) {
+              const uint64_t w = sm.ids[t];
 #pragma unroll
-          for (int k = 0; k < kTopk; ++k)
-            cold |= (lane < T && word0_id(w0, k) < uint32_t(kMaxExperts)) ||
-                    (lane + 32 < T && word0_id(w1, k) < uint32_t(kMaxExperts));
+              for (int k = 0; k < kTopk; ++k) cold |= word0_id(w, k) < uint32_t(kMaxExperts);
+            }
+          }
         }
         cold = __any_sync(0xffffffffu, cold);
         if (lane == 0) {
           sm.tag = tag;
+          sm.T = uint32_t(call_T);
           sm.flag = exit_now ? 1u : cold ? 2u : 0u;
         }
       }
@@ -1107,9 +1136,13 @@ __global__ void __launch_bounds__(kThreads, 1) rtx_persistent_kernel(RtxParams p
         if (threadIdx.x == 0) st_release_sys_u64(p.seg + kOffRtxState, 0);  // the sidecar relaunches on demand
         break;
       }
-      const int T = int(tag_tokens(tag));
+      const int T = int(sm.T);
       if (mode == 0) {  // no cold pick: acknowledge alone
         if (threadIdx.x == 0) {
+          if (T > kBaseTokens) {
+            *reinterpret_cast<volatile uint64_t*>(p.seg + kOffRec + kRecExtT) = 0ull;
+            fence_sys();
+          }
           st_relaxed_sys_u64(p.seg + kOffDone, tag);  // no data to order: no fence
           st_release_sys_u64(p.seg + kOffReady, 1);   // d1: after the done tag (the release orders it)
           W->last_tag = tag;
@@ -1121,7 +1154,7 @@ __global__ void __launch_bounds__(kThreads, 1) rtx_persistent_kernel(RtxParams p
       }
       ++seq;
       if (threadIdx.x == 0) W->call0 = globaltimer();
-      publish_call(W, sm, seq, tag);
+      publish_call(W, sm, seq, tag, T);
       if (threadIdx.x < 32) build_rows(sm, T);
       __syncthreads();
       mark(W, kEvPub);
@@ -1131,13 +1164,13 @@ __global__ void __launch_bounds__(kThreads, 1) rtx_persistent_kernel(RtxParams p
       __syncthreads();
       if (sm.flag) break;
       ++seq;
-      if (threadIdx.x < 32) build_rows(sm, int(tag_tokens(sm.tag)));
+      if (threadIdx.x < 32) build_rows(sm, int(sm.T));
       __syncthreads();
       mark(W, kEvWake);
       if (int(blockIdx.x) < num_stagers(int(sm.n_rows))) stage_rows(p, sm.rows, sm.n_rows, int(blockIdx.x), seq);
     }
     const uint32_t tag = sm.tag;
-    const int T = int(tag_tokens(tag));
+    const int T = int(sm.T);
     if (threadIdx.x < 32) plan_experts(p, sm, T, G);
     __syncthreads();
     if (blockIdx.x == 0) mark(W, kEvPlan);
@@ -1188,7 +1221,7 @@ __global__ void __launch_bounds__(kThreads, 1) rtx_persistent_kernel(RtxParams p
       for (int pr = threadIdx.x; pr < n_pairs; pr += blockDim.x) {
         const int t = sm.pair_token[pr], k = sm.pair_slot[pr];
         float wv;
-        asm volatile("ld.volatile.global.f32 %0, [%1];" : "=f"(wv) : "l"(p.seg + kOffRec + size_t(t) * kRecBytes + 8 + 4 * k));
+        asm volatile("ld.volatile.global.f32 %0, [%1];" : "=f"(wv) : "l"(p.seg + rec_off(t) + 8 + 4 * k));
         W->pair_w[pr] = wv;
       }
           __syncthreads();

@@ -116,6 +116,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.attr("LAYER_BYTES") = sizeof(peer3::LayerWeights);
   m.attr("SMEM_BYTES") = sizeof(peer3::Smem);
   m.attr("MAX_LAYERS") = peer3::kMaxLayers;
+  m.attr("MAX_TOKENS") = peer3::kMaxTokens;
   m.attr("MAX_PAIRS") = peer3::kMaxPairs;
   m.attr("PART1_FLOATS") = int64_t(peer3::kPart1Rows) * peer3::kUpTiles * 512;
   m.attr("PART2_FLOATS") = int64_t(peer3::kPart2Rows) * peer3::kOutTiles * 256;

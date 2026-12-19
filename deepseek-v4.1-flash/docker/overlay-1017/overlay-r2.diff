@@ -184,15 +184,16 @@ diff -ruN base-r2/vllm/renderers/deepseek_v4.py deliver/overlay-1017-r2/vllm/ren
 diff -ruN base-r2/vllm/tokenizers/deepseek_v41.py deliver/overlay-1017-r2/vllm/tokenizers/deepseek_v41.py
 --- a/vllm/tokenizers/deepseek_v41.py	2026-10-19 17:33:25
 +++ b/vllm/tokenizers/deepseek_v41.py	2026-10-20 09:51:12
-@@ -5,6 +5,7 @@
+@@ -5,6 +5,8 @@
  import collections
  import copy
  import functools
 +import json
  import re
  import threading
++from collections.abc import Iterable
  from typing import Any
-@@ -57,9 +58,131 @@
+@@ -57,9 +59,139 @@
  _IMAGE_PARTS = ("image_url", "input_image", "image_pil")
  _MM_URL_PREFIX = "vllm-mm-image:"
  
@@ -215,15 +216,23 @@ diff -ruN base-r2/vllm/tokenizers/deepseek_v41.py deliver/overlay-1017-r2/vllm/t
 +    return _UNESCAPE.sub(lambda m: m.group(1), text)
 +
 +
++def _added_token_pattern(tokens: Iterable[str]) -> str:
++    """Keep leftmost-longest matching without trying every placeholder at each '<' in source code."""
++    groups: dict[str, list[str]] = collections.defaultdict(list)
++    # Three characters separate <｜p and <|p (the two large placeholder families) from template tokens.
++    # Longest first also puts any shorter prefix-only token after its extensions. Keep groups noncapturing
++    # so the segment splitter below returns only the complete token and the text between matches.
++    for token in sorted(tokens, key=len, reverse=True):
++        groups[token[:3]].append(re.escape(token[3:]))
++    return "|".join(re.escape(prefix) + "(?:" + "|".join(tails) + ")" for prefix, tails in groups.items())
++
++
 +class _SpecialSpellingEscaper:
 +    """Escape added-token spellings in client text so they render, and later encode, as plain text."""
 +
 +    def __init__(self, added_vocab: dict[str, int]) -> None:
-+        def pattern(tokens):
-+            return re.compile("|".join(map(re.escape, sorted(tokens, key=len, reverse=True))))
-+
-+        self._all = pattern(added_vocab)
-+        self._assistant = pattern(t for t in added_vocab if t not in _GROUNDING_TOKENS)
++        self._all = re.compile(_added_token_pattern(added_vocab))
++        self._assistant = re.compile(_added_token_pattern(t for t in added_vocab if t not in _GROUNDING_TOKENS))
 +
 +    def escape(self, text: str, assistant: bool = False) -> str:
 +        if not isinstance(text, str):
@@ -324,7 +333,7 @@ diff -ruN base-r2/vllm/tokenizers/deepseek_v41.py deliver/overlay-1017-r2/vllm/t
  ) -> list[dict[str, Any]]:
      """Request messages -> the 1017 reference encoder's OpenAI-style input.
  
-@@ -95,6 +218,8 @@
+@@ -95,6 +227,8 @@
                          f"got {part_type!r}"
                      )
              message["content"] = blocks
@@ -333,16 +342,20 @@ diff -ruN base-r2/vllm/tokenizers/deepseek_v41.py deliver/overlay-1017-r2/vllm/t
      return result
  
  
-@@ -124,6 +249,8 @@
+@@ -124,9 +258,10 @@
  
      def __init__(self, tokenizer: HfTokenizer, added_vocab: dict[str, int], max_cached_tokens: int = 32_000_000) -> None:
          self._encode = functools.partial(tokenizer.encode, add_special_tokens=False)
 +        self._backend = tokenizer.backend_tokenizer
 +        self._plain_tokenizer = None
          self._added = dict(added_vocab)
-         alternatives = sorted(self._added, key=len, reverse=True)
-         self._split = re.compile("(" + "|".join(map(re.escape, alternatives)) + ")")
-@@ -142,14 +269,28 @@
+-        alternatives = sorted(self._added, key=len, reverse=True)
+-        self._split = re.compile("(" + "|".join(map(re.escape, alternatives)) + ")")
++        self._split = re.compile("(" + _added_token_pattern(self._added) + ")")
+         self._cache: collections.OrderedDict[str, array.array] = collections.OrderedDict()
+         self._cached_tokens = 0
+         self._max_cached_tokens = max_cached_tokens
+@@ -142,14 +277,28 @@
                  ids.extend(self._segment(part))
          return ids
  
@@ -373,7 +386,7 @@ diff -ruN base-r2/vllm/tokenizers/deepseek_v41.py deliver/overlay-1017-r2/vllm/t
          with self._lock:
              if text not in self._cache:
                  self._cache[text] = ids
-@@ -165,6 +306,7 @@
+@@ -165,6 +314,7 @@
      wrapped = copy.copy(tokenizer)
      added_vocab = tokenizer.get_added_vocab()
      segments = _SegmentEncoder(tokenizer, added_vocab)
@@ -381,7 +394,7 @@ diff -ruN base-r2/vllm/tokenizers/deepseek_v41.py deliver/overlay-1017-r2/vllm/t
  
      class _DeepseekV41Tokenizer(tokenizer.__class__):  # type: ignore
          def apply_chat_template(
-@@ -175,18 +317,27 @@
+@@ -175,18 +325,27 @@
          ) -> str | list[int]:
              # The generic renderer's conversation has already flattened text
              # parts with '\n'. V4.1 encodes the original messages with '\n\n'.
@@ -414,7 +427,7 @@ diff -ruN base-r2/vllm/tokenizers/deepseek_v41.py deliver/overlay-1017-r2/vllm/t
              if effort == "none":
                  thinking = False
                  effort = None
-@@ -215,10 +366,22 @@
+@@ -215,10 +374,22 @@
                      for key in ("truncation", "max_length")
                      if key in kwargs
                  }

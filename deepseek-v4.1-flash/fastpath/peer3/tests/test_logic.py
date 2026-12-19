@@ -1,8 +1,8 @@
 """Single-GPU end-to-end check of peer tier v3: GB300-side send/finish kernels and the persistent RTX kernel in one
 process (the persistent kernel on part of the SMs), real checkpoint experts, against the fp64 reference recipe.
 
-  python3 peer3/tests/test_logic.py [--layer 10] [--experts 4] [--calls 40] [--grid 20] [--fmt ckpt]
-Exercises: T = 1..8 (and 64), calls with no cold pick, repeated tags, determinism (same call twice -> same bits),
+  python3 peer3/tests/test_logic.py [--layer 10] [--experts 4] [--calls 40] [--grid 21] [--fmt rp]
+Requires the external b12x-spec CPU reference. Exercises both token banks, calls without cold picks, determinism
 and the kernel's per-call statistics records (rows, pairs, distinct cold / hot experts) against the host's count.
 """
 from __future__ import annotations
@@ -37,7 +37,7 @@ def main() -> None:
     ap.add_argument("--layer", type=int, default=10)
     ap.add_argument("--experts", type=int, default=4)
     ap.add_argument("--calls", type=int, default=40)
-    ap.add_argument("--grid", type=int, default=20)
+    ap.add_argument("--grid", type=int, default=21)  # 21 staging CTAs for 128 cold rows
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--fmt", choices=("rp",), default="rp", help="weight layout handed to the RTX kernel")
     a = ap.parse_args()
@@ -45,22 +45,13 @@ def main() -> None:
     torch.cuda.set_device(dev)
     g = peer3_ext.load("gb300")
     r = peer3_ext.load("rtx")
+    assert (g.PROTO_VERSION, g.MAX_TOKENS, g.SEG_BYTES) == (r.PROTO_VERSION, r.MAX_TOKENS, r.SEG_BYTES)
     print(f"built: seg {g.SEG_BYTES} B, work {r.WORK_BYTES} B, smem {r.SMEM_BYTES} B", flush=True)
 
     cold_global = list(range(7, 7 + 13 * a.experts, 13))  # global expert ids that are cold in this test
     Wcpu = ref.load_experts("/model", a.layer, cold_global)
-    if a.fmt == "rp":
-        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "b12x-spec"))
-        import spec
-
-        P = spec.logical_to_prepared(Wcpu["w13"], Wcpu["s13"], Wcpu["w2"], Wcpu["s2"], hidden_size=5120,
-                                     intermediate_size=2304)
-        W = {"w13": P.w13_rp.view(torch.uint8).reshape(-1).to(dev), "s13": P.w13_sfb.view(torch.uint8).reshape(-1).to(dev),
-             "w2": P.w2_rp.view(torch.uint8).reshape(-1).to(dev), "s2": P.w2_sfb.view(torch.uint8).reshape(-1).to(dev)}
-        n_cold = Wcpu["w13"].shape[0]
-    else:
-        W = {k: v.to(dev) for k, v in Wcpu.items()}
-        n_cold = Wcpu["w13"].shape[0]
+    W = ref.prepared_weights(Wcpu, dev)
+    n_cold = Wcpu["w13"].shape[0]
     row_map = torch.empty(E_TOTAL, dtype=torch.int32)
     hot = 0
     for e in range(E_TOTAL):
@@ -78,11 +69,11 @@ def main() -> None:
     state = torch.tensor([1, 0], dtype=torch.int32, device=dev)
     stats = torch.zeros(g.GB_STATS_WORDS, dtype=torch.int64, device=dev)
     layers = torch.zeros(r.MAX_LAYERS * r.LAYER_BYTES, dtype=torch.uint8)
-    layers[a.layer * r.LAYER_BYTES:(a.layer + 1) * r.LAYER_BYTES] = torch.frombuffer(bytearray(pack_layer(W, n_cold, 1 if a.fmt == "rp" else 0)),
-                                                                                       dtype=torch.uint8)
+    layers[a.layer * r.LAYER_BYTES:(a.layer + 1) * r.LAYER_BYTES] = torch.frombuffer(
+        bytearray(pack_layer(W, n_cold, 1)), dtype=torch.uint8)
     layers = layers.to(dev)
     work = torch.zeros(r.WORK_BYTES, dtype=torch.uint8, device=dev)
-    xstage = torch.zeros(64 * 5120, dtype=torch.bfloat16, device=dev)
+    xstage = ref.xstage(r, dev)
     part1 = torch.zeros(r.PART1_FLOATS, dtype=torch.float32, device=dev)
     part2 = torch.zeros(r.PART2_FLOATS, dtype=torch.float32, device=dev)
     inter = torch.zeros(r.MAX_PAIRS * 2304, dtype=torch.uint8, device=dev)
@@ -91,7 +82,7 @@ def main() -> None:
 
     # Everything the loop touches on the device is allocated and every kernel loaded before the persistent kernel
     # starts: a lazy module load or cudaMalloc behind a spinning kernel stalls the device (single-GPU test only).
-    MAXT = 64
+    MAXT = g.MAX_TOKENS
     ids_d = torch.zeros(MAXT, 6, dtype=torch.int64, device=dev)
     w_d = torch.zeros(MAXT, 6, dtype=torch.float32, device=dev)
     x_d = torch.zeros(MAXT, 5120, dtype=torch.bfloat16, device=dev)
@@ -119,14 +110,17 @@ def main() -> None:
     worst_rel = 0.0
     worst_abs = 0.0
     n_exact = n_elems = 0
-    sizes = [1, 2, 3, 4, 5, 6, 8, 1, 6, 6, 64] + [int(torch.randint(1, 9, (1,), generator=gen)) for _ in range(a.calls)]
+    sizes = [1, 2, 3, 4, 5, 6, 8, 1, 6, 6, 64, 65, MAXT]
+    sizes.extend(int(torch.randint(1, 9, (1,), generator=gen)) for _ in range(a.calls))
     pool_hot = [e for e in range(E_TOTAL) if e not in cold_global]
-    expected = []  # per published call: (tag, rows, pairs, distinct cold, distinct hot)
+    expected = []  # per published call: (tag, T, rows, pairs, distinct cold, distinct hot)
     cold_sets = []  # per call with work: its distinct cold-local experts
     for call, T in enumerate(sizes):
         ids = torch.empty(T, 6, dtype=torch.int64)
         for t in range(T):
             n_cold = int(torch.randint(0, 3, (1,), generator=gen)) if call % 5 else 0
+            if T > 64 and t == T - 1:
+                n_cold = 1  # exercise the last slot of the second bank
             chosen = [cold_global[int(i)] for i in torch.randperm(len(cold_global), generator=gen)[:n_cold]]
             rest = [pool_hot[int(i)] for i in torch.randperm(len(pool_hot), generator=gen)[: 6 - len(chosen)]]
             row = chosen + rest
@@ -142,7 +136,7 @@ def main() -> None:
                 w_d[:T].copy_(w_h[:T], non_blocking=True)
                 x_d[:T].copy_(x_h[:T], non_blocking=True)
                 y[:T].zero_()
-                tag = (int(state[0].item()) << 12) | (a.layer << 6) | (T - 1)
+                tag = (int(state[0].item()) << 12) | (a.layer << 6) | ((T - 1) & 63)
                 t0 = time.perf_counter()
                 g.send(ids_d[:T], w_d[:T], row_map, x_d[:T], hot_d[:T], has_d[:T], seg.dptr, state, a.layer, stats)
                 g.finish(y[:T], has_d[:T], seg.dptr, state, stats, 200_000_000, a.layer)
@@ -150,13 +144,12 @@ def main() -> None:
                 dt = time.perf_counter() - t0
                 outs.append(y[:T].cpu())
                 rmc = row_map.cpu()[ids]
-                expected.append((tag, int((rmc < 0).any(dim=1).sum()), int((rmc < 0).sum()),
+                expected.append((tag, T, int((rmc < 0).any(dim=1).sum()), int((rmc < 0).sum()),
                                  len(set(ids[rmc < 0].tolist())), len(set(ids[rmc >= 0].tolist()))))
                 if (rmc < 0).any():
                     cold_sets.append(set((-rmc[rmc < 0] - 1).tolist()))
         # Reference on the exact MXFP8 rows the send published.
-        xq = seg.host[g.OFF_XQ:g.OFF_XQ + 64 * 5120].view(64, 5120)[:T].clone()
-        xs = seg.host[g.OFF_XS:g.OFF_XS + 64 * 160].view(64, 160)[:T].clone()
+        xq, xs = ref.published_inputs(seg, g, T)
         rm = row_map.cpu()[ids]
         cold_ids = torch.where(rm < 0, -rm - 1, -1)
         exp_hot = torch.where(rm >= 0, rm, -1)
@@ -170,6 +163,7 @@ def main() -> None:
         mask = has_ref
         if mask.any():
             d = (got[mask] - refo[mask]).abs()
+            assert float(d.max()) < 2e-2, f"v3 output off at T={T}"
             scale = refo[mask].abs().max().clamp_min(1e-30)
             worst_abs = max(worst_abs, float(d.max()))
             worst_rel = max(worst_rel, float(d.max() / scale))
@@ -185,8 +179,10 @@ def main() -> None:
     recs = ring[ring["seq"] > 0]
     recs = recs[recs["seq"].argsort()]
     assert recs.size == len(expected) and list(recs["seq"]) == list(range(1, recs.size + 1)), "stats ring: missing records"
-    for rec, (tag, rows, pairs, n_cold, n_hot) in zip(recs, expected):
-        got = (int(rec["tag"]), int(rec["rows"]), int(rec["pairs"]), int(rec["n_cold"]), int(rec["n_hot"]))
+    for rec, (tag, T, rows, pairs, n_cold, n_hot) in zip(recs, expected):
+        packed = int(rec["tag"])
+        assert packed >> 16 == T, f"stats record width {packed >> 16} != expected {T}"
+        got = (packed & 0xFFFF, int(rec["rows"]), int(rec["pairs"]), int(rec["n_cold"]), int(rec["n_hot"]))
         assert got == (tag, rows, pairs, n_cold, n_hot), f"stats record {got} != expected {(tag, rows, pairs, n_cold, n_hot)}"
         assert (rec["busy_ns"] > 0) == (rows > 0), "stats record: busy time without work (or none with work)"
     prev_tags = [0] + [e[0] for e in expected[:-1]]  # each send forwards the GB300's wait of the call before it
@@ -206,6 +202,7 @@ def main() -> None:
         assert top == want, f"top list {top} != {want}"
         print(f"learned popularity matches; top {top}", flush=True)
     st = stats.cpu()
+    assert int(st[3]) == 0, "peer3 finish timed out"
     print(f"OK: {len(sizes)} calls; vs fp64 recipe: max abs {worst_abs:.3e}, max abs / max|ref| {worst_rel:.3e}, "
           f"{n_exact}/{n_elems} elements bit-equal; GB300-side waits {int(st[0])}, timeouts {int(st[3])}; "
           f"{recs.size} stats records match")

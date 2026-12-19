@@ -41,6 +41,8 @@ ds41_image_layout_ok() {
              /usr/local/lib/python3.12/dist-packages/vllm/entrypoints/anthropic \
              /usr/local/lib/python3.12/dist-packages/vllm/renderers \
              /usr/local/lib/python3.12/dist-packages/vllm/tokenizers \
+             /usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/sample/gumbel.py \
+             /usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py \
              /usr/lib/python3.12/sitecustomize.py; do
       [ -e "$p" ] || exit 1
     done' >/dev/null 2>&1

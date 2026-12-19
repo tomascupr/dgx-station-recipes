@@ -2,9 +2,10 @@
 
 This tree contains or links against:
 
-- **vLLM** — Apache-2.0. The image, the `sitecustomize` mechanism, and the modules the components patch.
-  The overlay files under `../docker/overlay-1017` and `../docker/overlay-58132` carry their own SPDX
-  headers and are vLLM code (Apache-2.0).
+- **vLLM** supplies the image and the Apache-2.0 code in the frontend, decoder and
+  [sampling overlays](../docker/README.md). The sampler incorporates vLLM #61161 and the adaptive
+  verification guard from #60945. The GPU regression in `../verify/step_seed.py` adapts the #61161 test.
+  The checkpoint encoder in the frontend follows DeepSeek's MIT licence. See [NOTICE](../NOTICE).
 - **DeepGEMM** — MIT, Copyright (c) 2025 DeepSeek. `megamoe_fork/` is a fork of two DeepGEMM headers;
   `LICENSE.DeepGEMM` is included.
 - **FlashInfer** — Apache-2.0. Used by vLLM and by several components (GEMM, top-k, attention helpers).
@@ -19,5 +20,5 @@ This tree contains or links against:
   scoring script in `../verify/data` come from that harness; `../verify/data/LICENSE.ronanlabs` is included.
   The underlying GSM8K questions are from OpenAI's grade-school-math (MIT).
 
-The prebuilt `.so` files are built from the sources under `../kernels/`; the DeepGEMM fork headers are
-shipped as source because DeepGEMM compiles them at runtime.
+The [build scripts](../kernels/README.md) use sources in `../kernels/` and `peer3/csrc/` for the
+prebuilt libraries. DeepGEMM compiles the fork headers at runtime.

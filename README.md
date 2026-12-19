@@ -14,9 +14,11 @@ get a private, OpenAI-compatible endpoint:
 - **[`glm-5.3-flash-fp8/`](glm-5.3-flash-fp8/), GLM-5.3-Flash (native FP8): by Tomas Cupr, new in this
   repository.** It takes the design of the DeepSeek recipe below to a different model, with its own expert
   routing, sidecar and kernels.
-- **[`deepseek-v4.1-flash/`](deepseek-v4.1-flash/), DeepSeek-V4.1-Flash-1017: by Garner McCloud**, unchanged from
-  [his repository](https://github.com/garnermccloud/dgx-station-recipes), which this one builds on (its history
-  starts with his two commits).
+- **[DeepSeek V4.1 Flash](deepseek-v4.1-flash/)** builds on
+  [Garner McCloud's recipe](https://github.com/garnermccloud/dgx-station-recipes).
+  This fork fixes speculative sampling and reduces the wait on long cached coding sessions.
+  The installer still downloads the official 1017 checkpoint. The
+  [December tests](deepseek-v4.1-flash/docs/CACHED-TOOLS.md) used the same 1214 weights on both sides.
 
 Every recipe carries its own CLI, docs, measured results and licence notices, so you can copy a recipe's directory
 on its own. The GLM, Inkling, and DeepSeek recipes add one GPU, an **RTX PRO 6000 (96 GB)**: none of these checkpoints fit in
@@ -55,9 +57,9 @@ Output tokens per second, with and without the RTX, the same shapes across all t
 
 DeepSeek and GLM serve 512K tokens per request (KV cache: 11.4M tokens for DeepSeek, ~680K for GLM); Inkling 2 Small
 serves 262K tokens per request (275K KV tokens on the default `166/138/80` split, or 340K on `placement-mix-kv340k.json`).
-Each recipe's `RESULTS.md` has every shape, the run it comes from and the command that reproduces it;
-the DeepSeek GB300-alone run is in `glm-5.3-flash-fp8/RESULTS.md`, since `deepseek-v4.1-flash/` is kept as Garner
-published it. DeepSeek runs use 60 s windows; GLM and Inkling decode sweeps use 30 s windows.
+The DeepSeek rows above compare the original [1017 dual-GPU measurements](deepseek-v4.1-flash/RESULTS.md)
+with the [GB300-only run](glm-5.3-flash-fp8/RESULTS.md). DeepSeek used 60-second windows.
+GLM and Inkling used 30-second decode windows. Each recipe gives its protocol in `RESULTS.md`.
 DeepSeek is faster than GLM with the RTX for two reasons: its experts are 4-bit (MXFP4) and GLM's 8-bit (FP8), so
 each GLM token reads about 1.8x the expert bytes (8 x 25.2 MB against 6 x 18.8 MB), and the DeepSeek recipe adds
 29 fast-path components.

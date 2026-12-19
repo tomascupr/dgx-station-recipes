@@ -1,4 +1,4 @@
-"""ds41 fastpath component `peer3`: the GB300 side of peer tier v3 for MoE layer calls with T <= 64 tokens.
+"""ds41 fastpath component `peer3`: the GB300 side of peer tier v3 for MoE layer calls with T <= 128 tokens.
 
 Wraps DeepseekV4MegaMoEExperts.forward as installed by the MegaMoE hook (mega_peer_hook, MEGA_PEER=2). For a
 target layer with T <= PEER3_MAX_T tokens:
@@ -10,14 +10,14 @@ target layer with T <= PEER3_MAX_T tokens:
 Larger batches (prefill), layers outside the rowmap and MEGA_COUNT runs fall through to the hook's own forward
 (peer tier v2 through the b12x sidecar). Needs the v3 sidecar (peer_server3.py) on the same segment.
 
-Env: VLLM_EXP_PEER3_SHM (default /dev/shm/vllm_peer_tier3), PEER3_MAX_T (default 64), PEER3_SPINS (wait bound,
+Env: VLLM_EXP_PEER3_SHM (default /dev/shm/vllm_peer_tier3), PEER3_MAX_T (default 128), PEER3_SPINS (wait bound,
 default 20,000,000 polls, as the v2 path), PEER3_PREBUILT (directory of prebuilt peer3_gb300_sm103*.so) or
 PEER3_BUILD_DIR (JIT build cache). PEER3_DIR (default: the peer3/ directory next to this file).
-PEER3_DETERMINISTIC_PREFILL (default 0; a slow test mode): calls with T > PEER3_MAX_T also go through v3, in 64-token
+PEER3_DETERMINISTIC_PREFILL (default 0; a slow test mode): calls with T > PEER3_MAX_T also go through v3, in PEER3_MAX_T
 chunks after MegaMoE (send + finish per chunk), instead of b12x, so greedy runs are bit-reproducible end to end.
 PEER3_PDL (default 1): launch the finish as a programmatic dependent of MegaMoE (its wait and host reads overlap
 the kernel boundary). PEER3_FOLD (default 1): when the MegaMoE fork v5 (fastpath_megamoe, peer3 finish fold) is
-active, this component's calls arm the fold instead of launching the finish: the send writes has[] into the fork's
+active, calls up to 64 rows can use the fold. The send writes has[] into the fork's
 fold control block, and MegaMoE's combine waits for the RTX, adds the cold rows and advances the call counter itself
 (bitwise the finish's numerics, the same one statistics wait per call). 0 = the finish kernel as before. PEER3_VERSION_WAIT_S (default 120): how long the first call waits for the sidecar's protocol version stamp
 before it fails the process (a sidecar from another peer3 build must never serve this one).
@@ -32,7 +32,7 @@ from fastpath_hook import activate as _hook_activate, register  # noqa: E402
 
 PEER3_DIR = os.environ.get("PEER3_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "peer3"))
 SHM = os.environ.get("VLLM_EXP_PEER3_SHM", "/dev/shm/vllm_peer_tier3")
-MAX_T = int(os.environ.get("PEER3_MAX_T", "64"))
+MAX_T = int(os.environ.get("PEER3_MAX_T", "128"))
 SPINS = int(os.environ.get("PEER3_SPINS", "20000000"))
 VERSION_WAIT_S = float(os.environ.get("PEER3_VERSION_WAIT_S", "120"))
 PDL = os.environ.get("PEER3_PDL", "1") != "0"  # finish as a programmatic dependent of MegaMoE
@@ -139,7 +139,7 @@ def mega_and_finish(p3: _Peer3, stock_forward, module, hidden_states, topk_weigh
 
 def _chunked(module, st, stock_forward, hidden_states, topk_weights, topk_ids, activation_clamp, fast_math):
     """PEER3_DETERMINISTIC_PREFILL: MegaMoE on the hot routes of all T tokens, then the cold rows through v3 in chunks
-    of up to 64 tokens (one send + finish each, exactly the decode path's numerics)."""
+    of up to MAX_T tokens (one send + finish each, exactly the decode path's numerics)."""
     import torch
 
     p3 = _peer3(hidden_states.device)
@@ -184,7 +184,7 @@ def patch(module) -> None:
         p3 = _peer3(hidden_states.device)
         ids = topk_ids.contiguous()
         hot_ids = torch.empty_like(ids)
-        has = fold_has(p3, self)
+        has = fold_has(p3, self) if T <= 64 else None
         folded = has is not None
         if not folded:
             has = torch.empty(T, dtype=torch.int8, device=ids.device)

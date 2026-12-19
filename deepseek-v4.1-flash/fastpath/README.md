@@ -17,7 +17,7 @@ then arms the comma-separated `DS41_FASTPATH` list through `fastpath_hook.instal
 | `libw6tp.so` | W6 exact top-p (`kernels/w6-moe/topp`) |
 | `libw6combine.so` | W6 v11 lane-parallel combine (`kernels/w6-moe/combine`) |
 | `libw8oproj.so` | W8 wo_a + MXFP8 quantize, split-K for sparse/drafter layers (`kernels/w8-persist`) |
-| `lib_seam_quant_cs16.so` | the W4 seam variant `quant_producer` launches at T 6/8 (`kernels/w4-boundary/seam-quant`) |
+| `lib_seam_quant_cs16.so` | the W4 seam variant `quant_producer` launches at T 4/6/8 (`kernels/w4-boundary/seam-quant`) |
 | `native_scales.py`, `a12_memory_policy.py`, `producer_*.py` | helpers of `a12_retire`, `a12_memory_guard`, `quant_producer` |
 | `w1attn/` | W1 decode attention runtime + `w1_attn_ext.so` |
 | `w3preattn/` | W3 pre-attention runtime + `w3_ext.so` + `libw8topkg.so` |

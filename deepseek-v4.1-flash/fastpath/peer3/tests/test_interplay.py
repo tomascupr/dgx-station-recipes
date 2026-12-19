@@ -18,6 +18,8 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, "/hook")
+sys.path.insert(0, os.path.join(HERE, "..", ".."))
+import fastpath_peer3  # noqa: E402
 import ref  # noqa: E402
 from rt_server import cold_experts  # noqa: E402
 
@@ -27,12 +29,6 @@ E_TOTAL, H, N_COLD = 384, 5120, 8
 def main() -> None:
     dev = torch.device("cuda", 0)
     torch.cuda.set_device(dev)
-    registered = []
-    fh = types.ModuleType("fastpath_hook")
-    fh.register = lambda comp, target: (lambda fn: registered.append(fn) or fn)
-    sys.modules["fastpath_hook"] = fh
-    sys.path.insert(0, "/w/fastpath")
-    import fastpath_peer3
     import peer_tier2
     from vllm.model_executor.layers.quantization.utils.mxfp8_utils import _mxfp8_e4m3_quantize_impl
 
@@ -43,7 +39,7 @@ def main() -> None:
     exec("def _forward(self, *a, **k):\n    raise AssertionError('v2 through the hook is not used here')\n", hook_ns)
     mod = types.ModuleType("vllm.models.deepseek_v4.nvidia.model")
     mod.DeepseekV4MegaMoEExperts = type("DeepseekV4MegaMoEExperts", (), {"forward": hook_ns["_forward"]})
-    registered[0](mod)
+    fastpath_peer3.patch(mod)
     cls = mod.DeepseekV4MegaMoEExperts
     cold = cold_experts(N_COLD)
     row_map = torch.empty(E_TOTAL, dtype=torch.int32)
@@ -75,13 +71,14 @@ def main() -> None:
 
     v3_after_v2 = []
     for rnd in range(6):
-        # v2: a prefill-sized call (T = 100)
-        ids, w, x = make(100, 0.4)
+        # Exercise v2 above the v3 cutoff.
+        prefill = fastpath_peer3.MAX_T + 2
+        ids, w, x = make(prefill, 0.4)
         ids_d, w_d, x_d = ids.to(dev), w.to(dev), x.to(dev)
         rm = row_map[ids]
         cold_ids = torch.where(rm < 0, -rm - 1, -1).to(torch.int32)
         xq, xs = _mxfp8_e4m3_quantize_impl(x_d.contiguous(), is_sf_swizzled_layout=False)
-        y2 = torch.zeros(100, H, dtype=torch.bfloat16, device=dev)
+        y2 = torch.zeros(prefill, H, dtype=torch.bfloat16, device=dev)
         has, pos, rows = peer2.send(xq, xs, cold_ids.to(dev), w_d, 0)
         peer2.finish(y2, has, pos, rows)
         torch.cuda.synchronize()
@@ -100,8 +97,7 @@ def main() -> None:
         rm = row_map[ids]
         cold3 = torch.where(rm < 0, -rm - 1, -1)
         p3 = fastpath_peer3._state
-        xq3 = p3.seg.host[p3.ext.OFF_XQ:p3.ext.OFF_XQ + 64 * H].view(64, H)[:6].clone()
-        xs3 = p3.seg.host[p3.ext.OFF_XS:p3.ext.OFF_XS + 64 * 160].view(64, 160)[:6].clone()
+        xq3, xs3 = ref.published_inputs(p3.seg, p3.ext, len(ids))
         ref3 = ref.cold_rows(Wc, xq3, xs3, cold3, w)
         d3 = (y3.cpu().double() - ref3).abs()
         # a few more v3 calls back to back (kernel already live)
@@ -110,12 +106,13 @@ def main() -> None:
             cls.forward(self, x_d, w_d, ids_d, activation_clamp=10.0)
         torch.cuda.synchronize()
         steady = (time.perf_counter() - t1) / 20
-        print(f"round {rnd}: v2 T=100 rows {int(rows)} cos vs fp64 {float(cos):.5f}; first v3 after v2 "
+        print(f"round {rnd}: v2 T={prefill} rows {int(rows)} cos vs fp64 {float(cos):.5f}; first v3 after v2 "
               f"{dt * 1e6:7.1f} us host, steady v3 {steady * 1e6:6.1f} us host, v3 max|d| vs fp64 {float(d3.max()):.2e}",
               flush=True)
         assert float(cos) > 0.995, "v2 output off"
         assert float(d3.max()) < 2e-2, "v3 output off"
     st = fastpath_peer3._state.stats.cpu()
+    assert int(st[3]) == 0 and int(peer2.words[2]) == 0, "peer finish timed out"
     print(f"OK: v2/v3 interleaved; v3 waits {int(st[0])}, timeouts {int(st[3])}; v2 timeouts {int(peer2.words[2])}")
     fastpath_peer3._state.seg.set_u64(fastpath_peer3._state.ext.OFF_CTRL, 1)
 

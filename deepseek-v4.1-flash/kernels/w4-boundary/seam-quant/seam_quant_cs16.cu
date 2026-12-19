@@ -1,4 +1,4 @@
-// lib_seam_quant_cs16.so: the W4 seam of src/csrc/boundary.cu for quant_producer (cluster 16, gsize 1, T 6/8 only).
+// lib_seam_quant_cs16.so: the W4 seam of src/csrc/boundary.cu for quant_producer (cluster 16, gsize 1, T 4/6/8).
 //
 //  w4_seam:  one launch = [cold-row add] + mHC post + collapse + exact RMSNorm + layer input (bf16) + MXFP8 forms.
 //            A cluster of CS CTAs per token group; CTA r owns TileLang virtual threads [r*64/CS, (r+1)*64/CS).
@@ -265,7 +265,7 @@ __global__ void __launch_bounds__(kSeamThreads, 1) seam_kernel(const SeamParams 
 extern "C" {
 
 int w4_seam_launch(const SeamParams* p, int cluster, int gsize, int pdl, cudaStream_t stream) {
-  if (cluster != 16 || gsize != 1 || (p->T != 6 && p->T != 8) ||
+  if (cluster != 16 || gsize != 1 || (p->T != 4 && p->T != 6 && p->T != 8) ||
       !p->layer_input || !p->fi_q || !p->fi_sf_swz || p->prep_x || p->fi_sf_lin)
     return 9410;
   const int nclusters = (p->T + gsize - 1) / gsize;

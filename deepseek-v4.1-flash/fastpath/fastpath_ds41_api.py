@@ -4,7 +4,8 @@ ds41_stop (vllm.v1.engine.detokenizer): stop strings match only in the answer, n
 output parser matches stop sequences in answer content and JSON output only; vLLM matches them anywhere in the output
 text, so a stop string the model writes while reasoning ends the request early. For a request whose prompt ends with
 <think> (thinking mode), each detokenizer update is split at the first </think>: stop strings are not checked before
-it, and afterwards a match may not start before the end of </think>. Requests without stop strings are untouched.
+it, and afterwards a match may not start before the end of </think>. At a complete ASCII thinking marker
+the ByteLevel output decoder only needs that marker as context for the first generated token.
 
 ds41_sampling (vllm.entrypoints.openai.chat_completion.protocol): thinking-mode requests sample at temperature 1.0 and
 top_p = max(requested or the server default, 0.95), whatever the client sent, and non-thinking requests at top_p 1.0
@@ -17,6 +18,7 @@ Env: DS41_THINK_START_ID (default 128821, <think>), DS41_THINK_END_ID (default 1
 DS41_NONTHINK_TOP_P (default 1.0).
 No torch or vllm import happens at module import time.
 """
+import copy
 import os
 import sys
 
@@ -48,11 +50,43 @@ def _windowed_check(check_stop_strings, output_text: str, new_char_count: int, s
     return stop_string, offset if offset == -1 else offset + start
 
 
+def _stream_request(tokenizers, tokenizer, request):
+    """Prime only the output DecodeStream with a complete final ByteLevel boundary.
+
+    tokenizers 0.23.2 step_decode_stream decodes the prefix twice on its first step. ByteLevel
+    concatenates bytes before UTF-8 conversion. An ASCII marker that survives decoding terminates
+    any incomplete character, so earlier bytes cannot affect the generated suffix. When the stream
+    emits its first text it drains all prompt IDs. Other decoders and arbitrary endings keep vLLM's
+    full prefix. Never change the actual engine request, prompt accounting, parser or KV cache.
+    """
+    ids = request.prompt_token_ids
+    if not ids or len(ids) < 512 or ids[-1] not in (THINK_START_ID, THINK_END_ID):
+        return request
+    backend = tokenizer._tokenizer
+    if (tokenizers.__version__ != "0.23.2"
+            or type(backend) is not tokenizers.Tokenizer
+            or type(backend.decoder) is not tokenizers.decoders.ByteLevel
+            or tokenizers.decoders.DecodeStream.__module__ != "tokenizers.decoders"):
+        return request
+    marker = "<think>" if ids[-1] == THINK_START_ID else "</think>"
+    tail = [ids[-1]]
+    if backend.decode(tail, skip_special_tokens=request.sampling_params.skip_special_tokens) != marker:
+        return request
+    stream_request = copy.copy(request)
+    stream_request.prompt_token_ids = tail
+    return stream_request
+
+
 @register("ds41_stop", "vllm.v1.engine.detokenizer")
 def patch_detokenizer(module) -> None:
     base = module.BaseIncrementalDetokenizer
+    fast = module.FastIncrementalDetokenizer
+    original_fast_init = fast.__init__
     original_init, original_update = base.__init__, base.update
     original_check = module.check_stop_strings
+
+    def fast_init(self, tokenizer, request) -> None:
+        original_fast_init(self, tokenizer, _stream_request(module.tokenizers, tokenizer, request))
 
     def __init__(self, request) -> None:
         original_init(self, request)
@@ -91,6 +125,7 @@ def patch_detokenizer(module) -> None:
 
     base.__init__ = __init__
     base.update = update
+    fast.__init__ = fast_init
     module.check_stop_strings = check_stop_strings
 
 

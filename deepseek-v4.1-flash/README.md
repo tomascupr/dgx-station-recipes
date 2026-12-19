@@ -1,41 +1,39 @@
-# DeepSeek-V4.1-Flash-1017 on a DGX Station GB300 (with an RTX PRO 6000 sidecar)
+# DeepSeek V4.1 Flash on a DGX Station GB300 and RTX PRO 6000
 
-This repo turns one NVIDIA DGX Station GB300 plus one RTX PRO 6000 into a fast, private
-[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) server: an OpenAI-compatible endpoint that does **~730 tok/s single-stream on code**
-(~500 on sampled reasoning), **~1,370 tok/s at 8 concurrent streams** and **~2,500 at 32**, with an
-11.4-million-token KV cache and the model's weights split across the two GPUs by a peer tier
-(hot experts on the GB300, cold experts on the RTX) and a set of kernel-level fast paths. Most replace a kernel
-with a bit-identical one; a few change numerics by design (the output projection runs in MXFP8, for example), so
-the stack as a whole is **not** bit-identical to stock vLLM — quality is validated by the checks below, not by
-bit-equality.
+This recipe serves an authenticated OpenAI-compatible endpoint. The GB300 runs the most frequently
+used experts. An RTX PRO 6000 runs the remaining experts while the GB300 works on the same tokens.
+The default context limit is **524,288 tokens** per request.
 
-You do not need to be a kernel engineer to run it. One command checks your machine, one starts it.
+This fork updates [Garner McCloud's engine](https://github.com/garnermccloud/dgx-station-recipes)
+with corrected speculative sampling, multi-request graph dispatch and faster processing of cached tool
+histories. In the [December comparison](docs/CACHED-TOOLS.md), a cached 194k-token tool turn started
+streaming in **118 ms**, down from **230 ms**. Sustained generation on a longer coding reply stayed
+near **500 tokens/s**. Both measurements used the same 1214 checkpoint throughout.
 
 ## Quick start
 
 ```bash
-git clone https://github.com/garnermccloud/dgx-station-recipes.git && cd dgx-station-recipes/deepseek-v4.1-flash
-./ds41 install          # checks the box, pulls vllm/vllm-openai:v0.31.0, downloads the weights (~40 min on a good link)
-./ds41 up               # first boot compiles kernels (~15 min with cold caches); later boots take ~9 min
+git clone https://github.com/tomascupr/dgx-station-recipes.git
+cd dgx-station-recipes/deepseek-v4.1-flash
+./ds41 install
+./ds41 up
+./ds41 verify --skip-gsm8k --skip-decode --skip-coding
 ```
 
-The release uses the stock `vllm/vllm-openai:v0.31.0` image; it does not build one. At launch the recipe mounts,
-read-only from this checkout: the 1017 frontend overlay, the vLLM #58132 decoder overlay, `sitecustomize.py`,
-`fastpath/`, the peer hook with its rowmap and tuning files, and b12x. `ds41 install` pulls the image.
+By default, `install` downloads [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
+and pulls the stock `vllm/vllm-openai:v0.31.0` image. Allow time for the weight download and about
+15 minutes for a first boot with cold kernel caches. The server mounts the frontend, decoder and
+[sampling overlays](docker/overlay-sampling/README.md), kernels and hook files read-only from this checkout.
 
-Then ask it something:
+Send a short request once `./ds41 status` reports a healthy endpoint. This example reads the key from
+the file created during installation.
 
 ```bash
-curl -s http://localhost:30003/v1/chat/completions \
-  -H "Authorization: Bearer $(cat ~/.ds41/api-key)" -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Explain what a KV cache is, in two sentences."}],"max_tokens":128}'
+printf 'Authorization: Bearer %s\n' "$(cat ~/.ds41/api-key)" |
+  curl -fsS http://localhost:30003/v1/chat/completions \
+    -H @- -H 'Content-Type: application/json' \
+    -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Explain a KV cache in two sentences."}],"reasoning_effort":"none","max_tokens":128}'
 ```
-
-`./ds41 status` gives you one screen: healthy or not, the endpoint URL, a copy-paste curl, GPU memory and uptime.
-
-That is the whole quick start. Everything below is optional reading, in the order you are likely to want it.
-
----
 
 ## What you get
 
@@ -43,12 +41,10 @@ That is the whole quick start. Everything below is optional reading, in the orde
 |---|---|
 | Model | DeepSeek-V4.1-Flash-1017: MXFP4 routed experts, FP8 dense weights, FP8 Engram tables in host memory, NVFP4 compressed KV cache (`nvfp4_ds_mla`: MXFP8 sliding window + NVFP4 compressed) |
 | Endpoint | OpenAI-compatible `http://localhost:30003/v1` (`/chat/completions`, `/completions`, `/models`) |
-| Speed, 1 stream | ~730 tok/s on code (fixed prompt, greedy; ~800 on the longer coding prompt), ~500 tok/s on reasoning at temperature 1.0 |
-| Speed, many streams | 983 / 1,373 / 1,936 / 2,524 tok/s aggregate at 4 / 8 / 16 / 32 streams |
-| Prefill | ~38–40K tok/s; first token in 0.4 s at 14K tokens, 1.4 s at 57K, 3.0 s at 114K |
-| Context | up to 512K tokens per request; an 11.4M-token GPU KV cache |
-| Quality | GSM8K-200 98.0 %, needles 3/3 at 174K tokens, tool calls pass |
-| Drafting | DSpark speculative decoding, draft length chosen per request from 5 or 7 tokens |
+| Speculative decoding | DSpark verifies 3, 5 or 7 drafts for a single request. A long copied passage can use up to 31. |
+| Default sampling | High reasoning effort, temperature 1.0, top-p 0.95 |
+| Original 1017 results | [Full protocol](RESULTS.md) for greedy coding, sampled reasoning, prefill and concurrent streams |
+| 1214 engineering checks | [Cached tool turns](docs/CACHED-TOOLS.md), seeded generation and sampler correctness |
 
 ## Requirements
 
@@ -58,9 +54,8 @@ That is the whole quick start. Everything below is optional reading, in the orde
   KV cache live here).
 * **RTX PRO 6000 Blackwell** with 96 GB GDDR7 — **required.** It holds the cold experts (~87 GiB of them); the
   GB300 loads 198.6 GiB and has 252 GiB, so the model does not fit without the sidecar.
-* **Host RAM: the Station's ~496 GB LPDDR5X.** While serving, about **320 GB** of it is in use: the FP8 Engram
-  tables pinned in host memory plus a 120 GB host KV overflow (`DS41_OFFLOAD_GB`). Measured 316.7 GiB on a live
-  server. This is the requirement people underestimate.
+* **Host RAM**. The Station has about 496 GB. Two FP8 Engram tables use about 188 GiB of pinned host memory.
+  The default keeps the KV cache on the GPU. Older configurations may still reserve 120 GB for host KV overflow.
 * **Disk: 700 GB free NVMe.** The container image is ~34 GB and the weights are 476 GB, plus scratch for the
   kernel cache and the CUDA graphs.
 * One machine, no networking between machines. The two GPUs talk over PCIe inside the box.
@@ -88,15 +83,21 @@ RTX ......................... FAIL
 | `./ds41 up` | start the server (zero config; auto-detects both GPUs) |
 | `./ds41 down` | stop/remove both containers and return `~/.ds41/state` to you (always safe to run) |
 | `./ds41 status` | one screen: health, endpoint, sample curl, GPU memory, uptime |
-| `./ds41 verify` | preflight (image, weights, GPUs, boot gate), a tool call and needles, one PASS/FAIL line each; `--full` adds GSM8K, decode and coding |
+| `./ds41 verify` | run all nine checks, including GSM8K, parallel decode and coding. Use an idle server |
 | `./ds41 bench` | quick speed check; `--full` runs the whole published suite in one session (~40 min) and writes JSON plus a markdown table |
 | `./ds41 logs` | follow the server log (`--boot` for the last start, `--kernel` for the JIT) |
-| `./ds41 update` | refresh the recipe (git pull) and pull the official image; keeps your config |
+| `./ds41 update` | after `./ds41 down`, pull the recipe and official image, keeping your config |
 | `./ds41 install` | safe to re-run at any time; it resumes where it stopped |
 | `./ds41 uninstall [--weights]` | asks first; stops containers, fixes state ownership, removes `~/.ds41` (keeps weights that live inside it); weights are deleted only with `--weights` and typing the full path |
 
-`./ds41 verify` is the one to run after any change. It runs six checks: four preflight checks, a tool call and
-needles at ~174K tokens. `./ds41 verify --full` adds GSM8K-200, decode and coding checks.
+Run `./ds41 down` before updating an existing checkout. The containers read code and kernels directly
+from the tree. After `./ds41 update`, run `./ds41 install --no-model` and `./ds41 up`.
+Check [the configured paths](serve/README.md) if you moved the checkout.
+
+The quick start runs six checks with `./ds41 verify --skip-gsm8k --skip-decode --skip-coding`.
+It checks the image, weights, GPUs and boot log, then makes a tool call and checks three needles
+at about 174k tokens. With no flags, `./ds41 verify` also runs GSM8K-200, a decode benchmark with
+up to 16 simultaneous requests and one coding run. `--full` repeats the coding test three times.
 
 ```
 preflight image PASS (vllm/vllm-openai:v0.31.0; DeepGEMM base hashes; overlay targets)
@@ -111,13 +112,12 @@ needle 3/3
 == 6 PASS, 0 FAIL
 ```
 
-## Performance, and how it was measured
+## Original 1017 performance
 
-All numbers below come from one `./ds41 bench --full` session on the reference box: one GB300 plus one RTX PRO 6000
-(driver 595.58.03), the official `vllm/vllm-openai:v0.31.0` image, release defaults (`DS41_UTIL` 0.95, rowmap h255,
-nothing else on the GB300), a fresh clone, 2026-10-28. Medians, with the interquartile range in brackets where a
-shape was run more than once. "Tokens per step" is how many tokens each speculative-decoding round actually
-committed; it moves with the content, so it sits next to every speed.
+These historical results come from one `./ds41 bench --full` session on 2026-10-28 using the official
+1017 weights, driver 595.58.03, image `vllm/vllm-openai:v0.31.0`, `DS41_UTIL=0.95` and the h255 rowmap.
+They predate the December changes. Medians include the interquartile range when available.
+Tokens per step counts the tokens committed in each round of speculative decoding.
 
 **Single stream**
 
@@ -157,49 +157,42 @@ sampled reasoning at many streams, 6+ on code), how many streams are in flight, 
 the prefix cache. Expect a few percent of run-to-run spread on single-stream numbers; acceptance varies more
 than step time.
 
-`RESULTS.md` has the raw numbers and the configuration sweep behind the defaults, and `./ds41 bench --full`
-reproduces all of this on your box in about 40 minutes.
+[RESULTS.md](RESULTS.md) gives the full historical protocol. Run `./ds41 bench --full` for current
+figures on your own hardware, or use the [cached tool checks](docs/CACHED-TOOLS.md) to time warm histories.
 
-## Quality
+## Quality and repeatability
 
-Measured on the shipped recipe, same box:
+The original 1017 run passed 196 of 200 GSM8K questions, the tool check and all three retrieval depths
+on a 173,517-token prompt. The December 1214 comparison passed 195 of 200 on **both** engines.
+The dedicated [sampling regression](verify/README.md) measures bias using known probabilities.
+Passing that test alone cannot establish that the model will solve more coding tasks.
 
-* **GSM8K-200** (thinking on, temperature 0.3, 200 problems): **196/200 = 98.0 %**.
-* **Needles at a 173,517-token prompt**: 3/3 at 10 %, 50 % and 90 % depth.
-* **Tool call**: correct function and arguments.
-* **`ds41 verify`: 6 PASS / 0 FAIL**, including a boot gate that asserts all 29 components print `ACTIVE` and
-  that no fallback line appears in the startup log.
-* **Not bit-identical to stock, by design.** Most fast paths are bit-identical to the kernel they replace;
-  `w8oproj` (o_proj in MXFP8), `lowb_aux` (a different K summation order) and the quantized draft head change
-  numerics deliberately. Measured 2026-10-23 with speculation off and identical batch shapes, the outputs diverge
-  from token 0/4/9. Quality is therefore validated by the checks above, not by bit-equality; `docs/ARCHITECTURE.md`
-  lists which is which.
-
-The one quality caveat is real and documented: past ~512 tokens of context, identical greedy requests can
-diverge from each other (upstream top-k tie ordering, not this recipe). See `docs/LIMITATIONS.md` before you
-build anything that depends on bit-exact reproducibility. That is a separate issue from the stock-vs-fast-path
-difference above: even with a fixed configuration, the recipe is not bit-identical to stock.
+Some kernels change floating-point reduction order or precision. Beyond about 512 tokens, top-k ties can
+also cause repeated greedy requests to diverge even on the same configuration. See
+[limitations](docs/LIMITATIONS.md) and [kernel details](docs/ARCHITECTURE.md).
+Keep the W5 and W6 code, ABI 5 library, verifier and sampler overlays together when upgrading.
 
 ## Configuration
 
-`./ds41 up` needs no configuration. If you already have the weights, set `DS41_MODEL_DIR` in
-`~/.ds41/config.env` before `./ds41 install` and it skips the download. Otherwise, when you want to change
-something, `~/.ds41/config.env` is one file with every operator knob commented and its default set to the shipped
-recipe:
+Fresh installs use the defaults below. `./ds41 install` preserves existing values in
+`~/.ds41/config.env`. Check the model, runtime directories and `DS41_OFFLOAD_GB` before restarting
+an older installation. Keep one checkout for all component paths. The old 120 GB host cache is
+optional and can be disabled by setting `DS41_OFFLOAD_GB=0`.
 
 ```bash
-# ~/.ds41/config.env  — uncomment only what you want to change
-# DS41_PORT=30003                  # OpenAI endpoint port
-# DS41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017   # weights you already have; install then skips the download
-# DS41_UTIL=0.95                   # fraction of the GB300 the server may use (default: DS41_UTIL_DEFAULT, config/recipe.env)
-# DS41_GPU_RESERVE_MIB=0           # memory another process on the GB300 may still take after boot
-# DS41_MAXLEN=524288               # maximum context length
-# DS41_OFFLOAD_GB=120              # host KV overflow
+# Example settings for ~/.ds41/config.env
+DS41_PORT=30003
+DS41_UTIL=0.95
+DS41_GPU_RESERVE_MIB=0
+DS41_MAXLEN=524288
+DS41_OFFLOAD_GB=0
 ```
 
-The full list, with what each switch does and when to touch it, is in `docs/ARCHITECTURE.md`. You should not
-need any of it to run the server. The fast-path component list, the MegaMoE rowmap and the pinned FlashInfer tune
-file are **fixed release constants** in `config/recipe.env`, not knobs — the release ships exactly one recipe.
+If you already have complete weights, set `DS41_MODEL_DIR` before installation. Verify the revision
+yourself. The installer checks for a config, an index and at least 48 shards. Use a separate model
+directory and cache when changing checkpoints. The [example configuration](config/ds41.env.example)
+documents operator settings. The kernel components, rowmap and tuning file are pinned in
+[recipe.env](config/recipe.env).
 
 ## If something goes wrong
 
@@ -214,18 +207,15 @@ file are **fixed release constants** in `config/recipe.env`, not knobs — the r
 Nothing is left half-started: `./ds41 down` always cleans up, `./ds41 uninstall` removes the runtime and returns
 the state tree to you, and `./ds41 install` can be re-run at any point.
 
-## Going deeper
+## Further reading
 
-* `docs/ARCHITECTURE.md` — how the peer tier, the fast-path components and the MegaMoE fork work, and every switch.
-* `docs/LIMITATIONS.md` — determinism past 512 tokens, forced sampling in thinking mode, first-boot JIT, and the
-  other things this recipe does not fix.
-* `docs/WHAT-DID-NOT-WORK.md` — the measured negative results. Read this before you spend a weekend on an idea.
-* `docs/BUILD-FROM-SOURCE.md` — why this release does not build an image; kernel rebuild notes only.
-* `RESULTS.md` — every measurement, with its protocol.
-* `docs/BENCH-DSPARK-2026-11-14.md` — 14 Nov real-prompt DSpark benches. k=5 through batch 8
-  is the measured winner (+3–7% short, +8–11% long per stream at c=6–8).
-* `ACKNOWLEDGEMENTS.md` — the projects and people this stands on.
-* `hf/MODEL_CARD.md` — the Hugging Face card; the weights are the official DeepSeek release, not re-hosted here.
+* [Architecture](docs/ARCHITECTURE.md) covers the peer tier, fast paths and MegaMoE fork.
+* [Limitations](docs/LIMITATIONS.md) covers determinism and sampling in thinking mode.
+* [Experiments that did not help](docs/WHAT-DID-NOT-WORK.md) records measured regressions.
+* [Rebuilding kernels](docs/BUILD-FROM-SOURCE.md) explains how to work with the stock serving image.
+* [Original measurements](RESULTS.md), [November draft-length comparison](docs/BENCH-DSPARK-2026-11-14.md)
+  and [December cached coding checks](docs/CACHED-TOOLS.md) cover different workloads.
+* [Acknowledgements](ACKNOWLEDGEMENTS.md) and the [original model card](hf/MODEL_CARD.md) cover provenance.
 
 ## Licence
 
