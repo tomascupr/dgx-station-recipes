@@ -12,34 +12,87 @@ near **500 tokens/s**. Both measurements used the same 1214 checkpoint throughou
 
 ## Quick start
 
+Check the [hardware and disk requirements](#requirements) first. Use an idle Station and a fresh shell.
+Both checkpoints use the same container names and port. Choose **one** of the two installation paths below.
+The [server](serve/serve.sh) listens on all host interfaces on port 30003 and requires an API key.
+
 ```bash
 git clone https://github.com/tomascupr/dgx-station-recipes.git
 cd dgx-station-recipes/deepseek-v4.1-flash
+```
+
+### OpenUncensored 1214
+
+Use this checkpoint to reproduce the [December coding tests](docs/CACHED-TOOLS.md). From
+`deepseek-v4.1-flash/`, set a separate home for its cache, config and API key. Repeat these exports
+in any new shell before running `./ds41` for 1214.
+
+```bash
+export DS41_HOME="$HOME/.ds41-1214"
+export DS41_MODEL_DIR="$DS41_HOME/models/DeepSeek-V4.1-Flash-1214-Uncensored"
+export DS41_SERVED=deepseek-v4.1-flash-1214
+```
+
+If you already have the [tested revision](https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored/tree/9b1a13fd6656c47aab4b6e0031e504b1db046ad6),
+set `DS41_MODEL_DIR` to its absolute directory and skip the download. Otherwise, check the Station
+first and download the checkpoint with the Hugging Face CLI (`hf`).
+
+```bash
+./ds41 install --preflight &&
+  hf download OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored \
+    --revision 9b1a13fd6656c47aab4b6e0031e504b1db046ad6 \
+    --local-dir "$DS41_MODEL_DIR"
+```
+
+Once the download succeeds, run both commands together. The first checks for the config, index and
+at least 48 weight shards. It does not check the revision. If it fails, finish the download before
+installing. The built-in downloader always targets the official 1017 repository.
+
+```bash
+./scripts/setup_model.sh --check && ./ds41 install
+```
+
+Continue to [start and check the server](#start-and-check-the-server) in the same shell.
+
+### Official 1017
+
+With the default settings, `install` downloads
+[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) under `~/.ds41`.
+
+```bash
 ./ds41 install
+```
+
+### Start and check the server
+
+Both paths use the stock `vllm/vllm-openai:v0.31.0` image. Allow about 15 minutes for a first boot
+with cold kernel caches. The server mounts the frontend, decoder, [sampling overlays](docker/overlay-sampling/README.md),
+kernels and hooks read-only from this checkout.
+
+```bash
 ./ds41 up
+./ds41 status
 ./ds41 verify --skip-gsm8k --skip-decode --skip-coding
 ```
 
-By default, `install` downloads [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
-and pulls the stock `vllm/vllm-openai:v0.31.0` image. Allow time for the weight download and about
-15 minutes for a first boot with cold kernel caches. The server mounts the frontend, decoder and
-[sampling overlays](docker/overlay-sampling/README.md), kernels and hook files read-only from this checkout.
-
-Send a short request once `./ds41 status` reports a healthy endpoint. This example reads the key from
-the file created during installation.
+Once the server is healthy, try a short request. Both setups accept the `deepseek` alias. The key
+comes from the selected installation.
 
 ```bash
-printf 'Authorization: Bearer %s\n' "$(cat ~/.ds41/api-key)" |
+key_file="${DS41_HOME:-$HOME/.ds41}/api-key"
+printf 'Authorization: Bearer %s\n' "$(cat "$key_file")" |
   curl -fsS http://localhost:30003/v1/chat/completions \
     -H @- -H 'Content-Type: application/json' \
-    -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Explain a KV cache in two sentences."}],"reasoning_effort":"none","max_tokens":128}'
+    -d '{"model":"deepseek","messages":[{"role":"user","content":"Explain a KV cache in two sentences."}],
+         "reasoning_effort":"none","max_tokens":128}'
 ```
 
 ## What you get
 
 | | |
 |---|---|
-| Model | DeepSeek-V4.1-Flash-1017: MXFP4 routed experts, FP8 dense weights, FP8 Engram tables in host memory, NVFP4 compressed KV cache (`nvfp4_ds_mla`: MXFP8 sliding window + NVFP4 compressed) |
+| Checkpoint | [Official 1017](#official-1017) by default, or [OpenUncensored 1214](#openuncensored-1214) from local weights |
+| Precision | MXFP4 routed experts, FP8 dense weights, FP8 Engram tables in host memory, NVFP4 compressed KV cache (`nvfp4_ds_mla`: MXFP8 sliding window + NVFP4 compressed) |
 | Endpoint | OpenAI-compatible `http://localhost:30003/v1` (`/chat/completions`, `/completions`, `/models`) |
 | Speculative decoding | DSpark verifies 3, 5 or 7 drafts for a single request. A long copied passage can use up to 31. |
 | Default sampling | High reasoning effort, temperature 1.0, top-p 0.95 |
@@ -67,8 +120,8 @@ printf 'Authorization: Bearer %s\n' "$(cat ~/.ds41/api-key)" |
 * Linux **aarch64** (Grace) — what a DGX Station GB300 runs. Nothing else: no Python, no CUDA toolkit, no
   compilers on the host.
 
-`./ds41 install` checks every one of these before it downloads anything, and tells you the exact fix if one is
-missing. Example of what it prints when something is wrong:
+Run `./ds41 install --preflight` before downloading weights to check the hardware and software.
+For example, a Station without the second GPU will report:
 
 ```
 GB300 ....................... PASS
@@ -80,15 +133,15 @@ RTX ......................... FAIL
 
 | command | what it does |
 |---|---|
-| `./ds41 up` | start the server (zero config; auto-detects both GPUs) |
-| `./ds41 down` | stop/remove both containers and return `~/.ds41/state` to you (always safe to run) |
+| `./ds41 up` | detect both GPUs and start the selected checkpoint |
+| `./ds41 down` | stop both containers and return the cache directory to your user |
 | `./ds41 status` | one screen: health, endpoint, sample curl, GPU memory, uptime |
 | `./ds41 verify` | run all nine checks, including GSM8K, parallel decode and coding. Use an idle server |
 | `./ds41 bench` | quick speed check; `--full` runs the whole published suite in one session (~40 min) and writes JSON plus a markdown table |
 | `./ds41 logs` | follow the server log (`--boot` for the last start, `--kernel` for the JIT) |
 | `./ds41 update` | after `./ds41 down`, pull the recipe and official image, keeping your config |
-| `./ds41 install` | safe to re-run at any time; it resumes where it stopped |
-| `./ds41 uninstall [--weights]` | asks first; stops containers, fixes state ownership, removes `~/.ds41` (keeps weights that live inside it); weights are deleted only with `--weights` and typing the full path |
+| `./ds41 install` | reuse complete weights or resume an official 1017 download. For 1214, [check the local files first](#openuncensored-1214) |
+| `./ds41 uninstall [--weights]` | after confirmation, stop the containers and remove the selected installation. Deleting weights also requires `--weights` and typing the full path |
 
 Run `./ds41 down` before updating an existing checkout. The containers read code and kernels directly
 from the tree. After `./ds41 update`, run `./ds41 install --no-model` and `./ds41 up`.
@@ -174,13 +227,14 @@ Keep the W5 and W6 code, ABI 5 library, verifier and sampler overlays together w
 
 ## Configuration
 
-Fresh installs use the defaults below. `./ds41 install` preserves existing values in
-`~/.ds41/config.env`. Check the model, runtime directories and `DS41_OFFLOAD_GB` before restarting
+Fresh installs use the defaults below. `./ds41 install` preserves existing settings in
+`$DS41_HOME/config.env`. The default home is `~/.ds41`. The 1214 example uses `~/.ds41-1214`.
+Check the model, runtime directories and `DS41_OFFLOAD_GB` before restarting
 an older installation. Keep one checkout for all component paths. The old 120 GB host cache is
 optional and can be disabled by setting `DS41_OFFLOAD_GB=0`.
 
 ```bash
-# Example settings for ~/.ds41/config.env
+# Example settings for config.env
 DS41_PORT=30003
 DS41_UTIL=0.95
 DS41_GPU_RESERVE_MIB=0
@@ -198,14 +252,14 @@ documents operator settings. The kernel components, rowmap and tuning file are p
 
 | symptom | what to do |
 |---|---|
-| `install` stops at a preflight check | it prints the exact fix; nothing has been downloaded yet |
-| the first `up` takes longer than later ones | the kernels compile once and are cached; with cold caches the first boot to healthy is ~15 min (~9 min after that), and later boots reuse the caches in `~/.ds41/state` |
+| `install` stops at a preflight check | resolve the reported problem before retrying installation |
+| the first `up` takes longer than later ones | the first boot compiles kernels and takes about 15 minutes. Later boots reuse the caches in `$DS41_HOME/state` and take about 9 minutes |
 | `status` says unhealthy | `./ds41 logs --boot`, then `./ds41 verify` |
 | out of memory on start | something else is using the GB300; `./ds41 status` shows who, `nvidia-smi` shows what |
 | want to rule the fast paths out | not a runtime option: the release ships one fixed recipe (`config/recipe.env`). Run `./ds41 verify` first. |
 
-Nothing is left half-started: `./ds41 down` always cleans up, `./ds41 uninstall` removes the runtime and returns
-the state tree to you, and `./ds41 install` can be re-run at any point.
+If the 1214 download stops early, repeat the [pinned download and file check](#openuncensored-1214).
+Running `./ds41 install` alone with an incomplete model directory starts an official 1017 download.
 
 ## Further reading
 
@@ -219,7 +273,6 @@ the state tree to you, and `./ds41 install` can be re-run at any point.
 
 ## Licence
 
-The recipe, scripts and documentation in this repo are released under the MIT licence (see `LICENSE`).
-The model weights are DeepSeek's, released under the MIT licence — this repo downloads them from the
-official release and does not redistribute them. Third-party components keep their own licences; see
-`NOTICE`.
+See the [MIT licence](LICENSE) for this recipe and [NOTICE](NOTICE) for third-party components.
+The weights are downloaded separately. See the terms for [official 1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
+or [OpenUncensored 1214](https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored/blob/9b1a13fd6656c47aab4b6e0031e504b1db046ad6/LICENSE).
