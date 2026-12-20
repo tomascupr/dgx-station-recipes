@@ -1,82 +1,100 @@
 # DGX Station recipes
 
-Serving recipes for an NVIDIA **DGX Station GB300**, each one a tested, one-command way to run a model on it and
-get a private, OpenAI-compatible endpoint:
+Run DeepSeek, Inkling, GLM or Kimi on **one NVIDIA DGX Station GB300 with an RTX PRO 6000 (96 GB)**.
+Each recipe starts an OpenAI-compatible server and includes the commands to check its speed and answers.
 
-- **[`inkling-2-small/`](inkling-2-small/), Inkling 2 Small (native NVFP4 + MXFP8 + DSpark): by Tomas Cupr.**
-  A 366.5 GiB hybrid MoE checkpoint served at **304 tok/s** (coding, 1 stream) and **1,516 tok/s** (32 streams)
-  via a zero-patch vLLM hook, an RTX PRO 6000 SM120 Triton sidecar, pinned Grace NVLink-C2C `HummingNVFP4Experts`
-  spill, 3-way CUDA stream overlap, FULL CUDA graphs, and DSpark MTP (`97.5%` GSM8K-200, `3/3` 220K needle).
-- **[`kimi-k3.1-pro/`](kimi-k3.1-pro/), Kimi K3.1 Pro (2-bit experts): by Tomas Cupr.** A 2.78-trillion-parameter
-  model with a 1.45 TiB checkpoint, whole, at about 30 tokens/s on the Station plus an RTX PRO 6000: routed experts
-  repacked to 2 bits and spread over the RTX, the GB300 and Grace memory, under stock vLLM. Weights:
-  [tomcupr/Kimi-K3.1-Pro-DGX-Station-2bit](https://huggingface.co/tomcupr/Kimi-K3.1-Pro-DGX-Station-2bit).
-- **[`glm-5.3-flash-fp8/`](glm-5.3-flash-fp8/), GLM-5.3-Flash (native FP8): by Tomas Cupr, new in this
-  repository.** It takes the design of the DeepSeek recipe below to a different model, with its own expert
-  routing, sidecar and kernels.
-- **[DeepSeek V4.1 Flash](deepseek-v4.1-flash/)** builds on
-  [Garner McCloud's recipe](https://github.com/garnermccloud/dgx-station-recipes).
-  This fork fixes speculative sampling and reduces the wait on long cached coding sessions.
-  The installer still downloads the official 1017 checkpoint. The
-  [December tests](deepseek-v4.1-flash/docs/CACHED-TOOLS.md) used the same 1214 weights on both sides.
+[Quick start](#quick-start) · [DeepSeek 1214 results](#deepseek-v41-flash-1214) · [RTX speedups](#what-the-second-gpu-adds)
 
-Every recipe carries its own CLI, docs, measured results and licence notices, so you can copy a recipe's directory
-on its own. The GLM, Inkling, and DeepSeek recipes add one GPU, an **RTX PRO 6000 (96 GB)**: none of these checkpoints fit in
-the GB300's HBM, so cold MoE experts live on the RTX and run in a sidecar process overlapped with the GB300.
-Without it, the GB300 reads those experts from Grace memory on every step; with it, all three run **2-4x faster** on the same box.
+## Choose a recipe
 
-Output tokens per second, with and without the RTX, the same shapes across all three models (footnotes):
+| Model and setup | Context | Single-stream decode |
+|---|---:|---|
+| [DeepSeek V4.1 Flash 1214](deepseek-v4.1-flash/README.md#openuncensored-1214) | 524,288 | **501 tok/s** · [197k-token coding session, high effort](deepseek-v4.1-flash/docs/CACHED-TOOLS.md) |
+| [DeepSeek V4.1 Flash 1017](deepseek-v4.1-flash/README.md#official-1017) | 524,288 | **734 tok/s** · [Fixed coding prompt, thinking off](deepseek-v4.1-flash/RESULTS.md) |
+| [Inkling 2 Small](inkling-2-small/README.md) | 262,144 | **304 tok/s** · [Python test generation, low effort](inkling-2-small/RESULTS.md) |
+| [GLM-5.3-Flash FP8](glm-5.3-flash-fp8/README.md) | 524,288 | **217 tok/s** · [Fixed coding prompt, low effort](glm-5.3-flash-fp8/RESULTS.md) |
+| [Kimi K3.1 Pro 2-bit](kimi-k3.1-pro/README.md) | 131,072 | **29.9 tok/s** · [Explanation, coding and summary](kimi-k3.1-pro/RESULTS.md) |
 
-| model | setup | code, 1 stream ¹ | reasoning, 1 stream ² | 8 streams ² | 32 streams ² |
-|---|---|---|---|---|---|
-| GLM-5.3-Flash (native FP8) | GB300 alone ³ | 75 | 82 | 147 | 176 |
-| | GB300 + RTX PRO 6000: [`glm-5.3-flash-fp8/`](glm-5.3-flash-fp8/), by Tomas Cupr | **217** | **242** | **617** | **633** |
-| | **speedup** | **2.9x** | **3.0x** | **4.2x** | **3.6x** |
-| Inkling 2 Small (NVFP4 + MXFP8) | GB300 alone ⁵ | 139 | 122 | 225 | 499 |
-| | GB300 + RTX PRO 6000: [`inkling-2-small/`](inkling-2-small/), by Tomas Cupr | **304** | **260** | **714** | **1,516** |
-| | **speedup** | **2.2x** | **2.1x** | **3.2x** | **3.0x** |
-| DeepSeek-V4.1-Flash-1017 | GB300 alone ⁴ | 171 | 130 | 326 | 584 |
-| | GB300 + RTX PRO 6000: [`deepseek-v4.1-flash/`](deepseek-v4.1-flash/), by Garner McCloud | **734** | **501** | **1,373** | **2,524** |
-| | **speedup** | **4.3x** | **3.8x** | **4.2x** | **4.3x** |
+Context is the token limit per request. The **OpenUncensored 1214** and **official 1017** runs used
+different prompts and reasoning settings. The paired tests below isolate the engine changes on 1214.
 
-1. The same fixed coding prompt (the coding task of Fraser Price's BRRR bench), greedy, 2,048 tokens out.
-   DeepSeek runs it with thinking off; GLM-5.3-Flash and Inkling 2 Small run it at reasoning effort low.
-2. GSM8K questions at temperature 1.0 with thinking on (GLM: effort max; Inkling: effort high), each stream asking
-   the next question when one ends; aggregate over all streams.
-3. Stock vLLM on the GB300 with the RTX unused: the experts that do not fit in HBM stay in Grace memory and are read
-   over NVLink-C2C on every step (`glm-5.3-flash-fp8/baseline/serve-glm53-gb300-stock.sh`). Same box, image, model
-   flags and benchmark as the recipe row below it.
-4. vLLM's own DGX Station configuration for this model (recipes.vllm.ai, image v0.32.0) on the GB300 with the RTX
-   unused, experts in Grace memory as in 3. It is tuned for the GB300 alone (3 speculative drafts instead of 5) and
-   runs at most 24 requests at once (`glm-5.3-flash-fp8/baseline/serve-deepseek-gb300-stock.sh`). Measured for
-   this repository on 2026-11-06 with Garner's benchmark, unchanged. The recipe row below it is Garner's release
-   run; on the Station this baseline ran on, his recipe measured the same or slightly more.
-5. Same `inkling-2-small` vLLM image (`inkling-2-mini`), DSpark (`7` drafts), C1–C64 FULL CUDA graphs, 3-way stream
-   overlap, and `160` GB300 NVFP4 experts (`384` MXFP8), with the RTX unused (`224` NVFP4 experts in pinned Grace UVA)
-   against the recipe's `166` GB300 / `138` RTX / `80` Grace split (`inkling-2-small/RESULTS.md`, 2026-11-30).
+## DeepSeek V4.1 Flash 1214
 
-DeepSeek and GLM serve 512K tokens per request (KV cache: 11.4M tokens for DeepSeek, ~680K for GLM); Inkling 2 Small
-serves 262K tokens per request (275K KV tokens on the default `166/138/80` split, or 340K on `placement-mix-kv340k.json`).
-The DeepSeek rows above compare the original [1017 dual-GPU measurements](deepseek-v4.1-flash/RESULTS.md)
-with the [GB300-only run](glm-5.3-flash-fp8/RESULTS.md). DeepSeek used 60-second windows.
-GLM and Inkling used 30-second decode windows. Each recipe gives its protocol in `RESULTS.md`.
-DeepSeek is faster than GLM with the RTX for two reasons: its experts are 4-bit (MXFP4) and GLM's 8-bit (FP8), so
-each GLM token reads about 1.8x the expert bytes (8 x 25.2 MB against 6 x 18.8 MB), and the DeepSeek recipe adds
-29 fast-path components.
+After 178 file reads, the next reply started in **118 ms**, down from **230 ms**. The test replayed
+synthetic file histories and asked the model to reply `READY`. Both the previous development build
+and the updated engine used **OpenUncensored 1214**, high reasoning effort and a warm prefix cache.
+Times are medians to the first streamed content, including reasoning.
+
+| Cached history | Before | Updated | Saved |
+|---|---:|---:|---:|
+| 194k tokens, 178 file reads | 230 ms | **118 ms** | 49% |
+| 194k tokens, 172 reads of code with many `<` operators | 369 ms | **109 ms** | 70% |
+| 392k tokens, 360 file reads | 370 ms | **181 ms** | 51% |
+
+The engine spends less time matching special tokens and initializing the output decoder. The model still
+receives the full prompt. A cold 194k-token request took **4.67 seconds** to start.
+
+In 24 paired coding runs with 2,048 output tokens each, median decode after the first token stayed
+near **500 tok/s** (505 before, 501 after). Including the initial wait, the medians were 479 and 488 tok/s.
+
+The update also corrected a sampling bias. In a test with a 50% target probability, the observed frequency
+went from 41.87% to 49.89%. Both engines scored **195/200 on GSM8K** and **48/48 on mixed math and tool requests**.
+
+[Run 1214](deepseek-v4.1-flash/README.md#openuncensored-1214) · [Measurements and reproduction steps](deepseek-v4.1-flash/docs/CACHED-TOOLS.md) · [Sampler checks](deepseek-v4.1-flash/docker/overlay-sampling/README.md)
 
 ## Quick start
 
+Clone the repository on the Station. Choose one recipe and check its disk and memory requirements before downloading weights.
+
 ```bash
 git clone https://github.com/tomascupr/dgx-station-recipes.git
-cd dgx-station-recipes/glm-5.3-flash-fp8      # or inkling-2-small (./inkling2), or deepseek-v4.1-flash (./ds41)
-./glm53 install
-./glm53 up
+cd dgx-station-recipes
 ```
 
-Then read that recipe's `README.md`.
+Run the commands inside the selected directory. **A fresh `./ds41 install` downloads official 1017.**
+For OpenUncensored 1214, [download and check the pinned weights first](deepseek-v4.1-flash/README.md#openuncensored-1214).
 
-## Licence
+| Directory | Prepare | Start and check |
+|---|---|---|
+| [`deepseek-v4.1-flash/`](deepseek-v4.1-flash/) | [1214 setup](deepseek-v4.1-flash/README.md#openuncensored-1214) or [1017 setup](deepseek-v4.1-flash/README.md#official-1017) | `./ds41 up && ./ds41 status` |
+| [`inkling-2-small/`](inkling-2-small/) | [Local checkpoint](inkling-2-small/README.md#quick-start) | `./inkling2 up && ./inkling2 status` |
+| [`glm-5.3-flash-fp8/`](glm-5.3-flash-fp8/) | `./glm53 install` | `./glm53 up && ./glm53 status` |
+| [`kimi-k3.1-pro/`](kimi-k3.1-pro/) | `./kimi install` | `./kimi up && ./kimi status` |
 
-MIT (see `LICENSE`), copyright 2026 Garner McCloud; `glm-5.3-flash-fp8/`, `kimi-k3.1-pro/` and `inkling-2-small/` copyright 2026 Tomas Cupr, apart from the
-files a recipe's `NOTICE` credits to others. Each recipe's `NOTICE` lists the third-party code and data it includes and
-their licences. `glm-5.3-flash-fp8/` follows the design of Garner's `deepseek-v4.1-flash/`.
+The 1214 download and the Kimi installer both use the Hugging Face CLI (`hf`). Kimi uses
+[packed 2-bit weights](https://huggingface.co/tomcupr/Kimi-K3.1-Pro-DGX-Station-2bit).
+The default ports are 30003 for DeepSeek, 30008 for Inkling, 30004 for GLM and 30005 for Kimi.
+
+## What the second GPU adds
+
+The recipes split the model's experts across the GB300 and the RTX. Both GPUs work on the same tokens
+in parallel. Inkling and Kimi also keep some experts in Grace memory.
+
+Each cell shows **GB300 alone → GB300 with RTX** in output tokens per second. The 8- and 32-stream
+rows give totals across all clients. Speedups use the original rates before rounding.
+
+| Workload | [DeepSeek 1017](deepseek-v4.1-flash/RESULTS.md) | [Inkling 2 Small](inkling-2-small/RESULTS.md) | [GLM-5.3-Flash](glm-5.3-flash-fp8/RESULTS.md) |
+|---|---:|---:|---:|
+| Coding, 1 stream | 171 → **734** (4.3×) | 139 → **304** (2.2×) | 75 → **217** (2.9×) |
+| GSM8K, 1 stream | 130 → **501** (3.8×) | 122 → **260** (2.1×) | 82 → **242** (3.0×) |
+| GSM8K, 8 streams | 326 → **1,373** (4.2×) | 225 → **714** (3.2×) | 147 → **617** (4.2×) |
+| GSM8K, 32 streams | 584 → **2,524** (4.3×) | 499 → **1,516** (3.0×) | 176 → **633** (3.6×) |
+
+- **DeepSeek 1017** compares [two separately tuned systems](glm-5.3-flash-fp8/RESULTS.md#deepseek-v41-flash-on-the-gb300-alone-for-the-root-readme-2026-11-06).
+  They used different vLLM versions and draft counts. The GB300-only run scheduled at most 24 requests
+  at once. The 1214 tests used both GPUs throughout.
+- **Inkling** used the same image and seven drafts on both runs. Adding the RTX reduced the number of
+  NVFP4 experts in Grace memory from 224 to 80 per layer.
+- **GLM** used the same Station, image, model settings and prompts for both runs.
+
+The coding tests generated 2,048 tokens with greedy sampling. DeepSeek and GLM used the fixed coding task
+from Fraser Price's BRRR benchmark. Inkling used a Python module review. GSM8K runs used temperature 1
+with reasoning enabled, measured over 60 seconds for DeepSeek and 30 seconds for GLM and Inkling.
+
+## Credits and licence
+
+The DeepSeek recipe builds on [Garner McCloud's original work](https://github.com/garnermccloud/dgx-station-recipes).
+Tomas Cupr wrote the GLM, Inkling and Kimi recipes. GLM follows the DeepSeek design.
+
+See the [MIT licence](LICENSE) and the third-party notices for [DeepSeek](deepseek-v4.1-flash/NOTICE),
+[Inkling](inkling-2-small/NOTICE), [GLM](glm-5.3-flash-fp8/NOTICE) and [Kimi](kimi-k3.1-pro/NOTICE).
