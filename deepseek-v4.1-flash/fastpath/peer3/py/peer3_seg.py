@@ -32,7 +32,7 @@ class Segment:
             os.close(fd)
         self.host = torch.frombuffer(self.buf, dtype=torch.uint8)
         if zero_header:
-            self.host[: 4096 + 64 * 128].zero_()
+            self.host.zero_()
         from cuda.bindings import runtime as rt
 
         flags = rt.cudaHostRegisterMapped | rt.cudaHostRegisterPortable

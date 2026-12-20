@@ -1,9 +1,9 @@
 """RTX side of the round-trip benchmark: real cold experts (b12x prepared layout) served by the persistent kernel.
 
   python3 peer3/tests/rt_server.py --seg /dev/shm/w4rtx/peer3_rt --layer 10 --experts 4 [--idle 30] [--flush-mb 96]
-Allocates < 200 MiB: the experts (18.8 MB each), the kernel's work buffers and an L2 flush buffer swept after each
-call (so every call streams its weights from DRAM, as in serving). Exits when the control word is set or after
---idle seconds without a call, then prints the kernel's own per-call statistics.
+Requires the external b12x-spec CPU reference. The optional L2 flush buffer is swept after each call to force
+DRAM reads. Exits when the control word is set or after --idle seconds without a call, then prints the kernel's
+own per-call statistics.
 """
 from __future__ import annotations
 
@@ -18,12 +18,10 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "py"))
 sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(HERE, "..", "..", "b12x-spec"))
 import peer3_ext  # noqa: E402
 import peer3_seg  # noqa: E402
 import peer3_stats  # noqa: E402
 import ref  # noqa: E402
-import spec  # noqa: E402
 
 
 def cold_experts(n: int) -> list[int]:
@@ -46,9 +44,7 @@ def main() -> None:
     torch.cuda.set_device(dev)
     r = peer3_ext.load("rtx")
     Wc = ref.load_experts("/model", a.layer, cold_experts(a.experts))
-    P = spec.logical_to_prepared(Wc["w13"], Wc["s13"], Wc["w2"], Wc["s2"], hidden_size=5120, intermediate_size=2304)
-    W = {"w13": P.w13_rp.view(torch.uint8).reshape(-1).to(dev), "s13": P.w13_sfb.view(torch.uint8).reshape(-1).to(dev),
-         "w2": P.w2_rp.view(torch.uint8).reshape(-1).to(dev), "s2": P.w2_sfb.view(torch.uint8).reshape(-1).to(dev)}
+    W = ref.prepared_weights(Wc, dev)
     layers = torch.zeros(r.MAX_LAYERS * r.LAYER_BYTES, dtype=torch.uint8)
     rec = struct.pack("<QQQQii", W["w13"].data_ptr(), W["s13"].data_ptr(), W["w2"].data_ptr(), W["s2"].data_ptr(),
                       a.experts, 1)
@@ -56,7 +52,7 @@ def main() -> None:
         layers[lay * r.LAYER_BYTES:(lay + 1) * r.LAYER_BYTES] = torch.frombuffer(bytearray(rec), dtype=torch.uint8)
     layers = layers.to(dev)
     work = torch.zeros(r.WORK_BYTES, dtype=torch.uint8, device=dev)
-    xstage = torch.zeros(64 * 5120, dtype=torch.bfloat16, device=dev)
+    xstage = ref.xstage(r, dev)
     part1 = torch.zeros(r.PART1_FLOATS, dtype=torch.float32, device=dev)
     part2 = torch.zeros(r.PART2_FLOATS, dtype=torch.float32, device=dev)
     inter = torch.zeros(r.MAX_PAIRS * 2304, dtype=torch.uint8, device=dev)
@@ -66,6 +62,7 @@ def main() -> None:
     print(f"rtx server: {a.experts} experts of layer {a.layer}, device memory "
           f"{torch.cuda.memory_allocated() / 2**20:.0f} MiB", flush=True)
     seg = peer3_seg.Segment(a.seg, r.SEG_BYTES, dev, create=True, zero_header=True)
+    seg.set_u64(r.OFF_VERSION, r.PROTO_VERSION)
     free, total = torch.cuda.mem_get_info()
     print(f"rtx server: device free {free / 2**20:.0f} MiB of {total / 2**20:.0f} before launch", flush=True)
     t0 = time.time()

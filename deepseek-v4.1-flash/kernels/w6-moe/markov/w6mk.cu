@@ -3,7 +3,7 @@
 // Production (DSparkSpeculator._sample_sequential with W5's tail_markov) runs, per draft step s = 0..S-1:
 //   bias = bf16(cuBLAS(embed_s @ markov_w2^T))                      [R, V]   (66 MB of w2 read per step)
 //   logits = bf16(f32(base[:, s]) + f32(bias)); q_cache[req, s] = logits
-//   token_s = argmax(logits / temp + Gumbel(seed, sample_pos - 1 + 2^30, token))   (plain argmax at temp 0)
+//   token_s = argmax(logits / temp + Gumbel(spec_step_seed(seed, s), sample_pos - 1 + 2^30, token))
 //   embed_{s+1} = markov_w1[token_s]
 // i.e. 2 launches per step. Here one cooperative grid (one CTA per SM) owns contiguous vocabulary slices: each CTA
 // queues its whole w2 slice for L2 at start (bulk prefetch), streams it into tensor-core fragments at step 0 and keeps
@@ -348,7 +348,9 @@ __global__ void __launch_bounds__(kThreads, 1) markov_kernel(const __grid_consta
         const int st = p_st[m * a.S + s];
         __nv_bfloat16* cache_row = st >= 0 ? a.cache + st * a.cache_s0 + s * a.cache_s1 : nullptr;
         const float temp = p_temp[m * a.S + s];
-        const long long seed = p_seed[m * a.S + s], pos = p_pos[m * a.S + s];
+        // vLLM #61161: the same uncommitted position may be drafted again at a different step.
+        const long long seed = p_seed[m * a.S + s] ^ (static_cast<long long>(s) << 32);
+        const long long pos = p_pos[m * a.S + s];
         const int sl = src + (m >> 1), j = m & 1;
 #pragma unroll
         for (int p = 0; p < kPairs; ++p) {
@@ -418,7 +420,7 @@ __global__ void __launch_bounds__(kThreads, 1) markov_kernel(const __grid_consta
 
 }  // namespace
 
-extern "C" int w6mk_abi() { return 4; }
+extern "C" int w6mk_abi() { return 5; }  // Reject binaries that still reuse a draw across verification rounds.
 extern "C" int w6mk_args_size() { return static_cast<int>(sizeof(Args)); }
 extern "C" int w6mk_max_reqs() { return kMaxReqs; }
 extern "C" int w6mk_tile() { return kTile; }

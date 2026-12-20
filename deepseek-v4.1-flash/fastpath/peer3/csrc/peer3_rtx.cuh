@@ -34,8 +34,8 @@ constexpr int kExpWords = (kMaxExperts + 31) / 32;  // 5-word bitmap of cold exp
 #define PEER3_CALL_COPIES 16
 #endif
 constexpr int kCallCopies = PEER3_CALL_COPIES;  // copies of the call block; CTA b reads copy b % kCallCopies
-constexpr int kCallWords = 80;                  // header + kMaxTokens slot words, padded to whole 128 B lines
-constexpr int kHintWord = kCallWords - 1;       // the call block's word 79: CTA 0's copy of the newest hint word
+constexpr int kCallWords = 144;                 // header + 128 slot words + hint, padded to 128 B lines
+constexpr int kHintWord = kCallWords - 1;       // the call block's word 143: CTA 0's copy of the newest hint word
 constexpr int kThreads = 256;
 constexpr int kUpTiles = kInter / 256;         // 9 tile pairs (up tile i, gate tile i + 9) of w13
 constexpr int kOutTiles = kHidden / 256;       // 20 column tiles of w2
@@ -45,8 +45,8 @@ constexpr int kMT = 8;                         // tokens per chunk (the MMA's N)
 constexpr int kTileBytes = 16384;
 constexpr int kSfBytes = 1024;
 constexpr int kStages = 2;
-constexpr int kPart1Rows = 1344;               // default capacity: ks1 * pairs (fp32 [.., 512] FC1 partials)
-constexpr int kPart2Rows = 640;                // default capacity: ks2 * pairs (fp32 [.., 256] per column tile)
+constexpr int kPart1Rows = 1536;               // >= 2 * kMaxPairs (1536) for ks1 >= 2 at T=128
+constexpr int kPart2Rows = 768;                // >= kMaxPairs (768) for ks2 >= 1 at T=128
 constexpr float kSwigluLimit = 10.0f;
 constexpr int kPrefetchMax = 8;                // most popular cold experts per layer kept for the L2 prefetch
 constexpr uint32_t kPopHalveEvery = 1024;      // a layer's popularity counters halve every this many of its calls

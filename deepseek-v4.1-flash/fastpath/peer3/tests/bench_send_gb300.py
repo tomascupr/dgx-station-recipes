@@ -94,7 +94,7 @@ def main() -> None:
         print(f"T={T}: timing send", flush=True)
         t3 = time_graph(lambda: g.send(ids, w, row_map, x, hot3, has3, seg.dptr, state, 10))
         print(f"T={T}: timing route_send2", flush=True)
-        t2 = time_graph(lambda: peer_fused2.route_send2(peer, ids, w, row_map, None, x, 10, H, K, 64))
+        t2 = time_graph(lambda: peer_fused2.route_send2(peer, ids, w, row_map, x, 10, H, K, 64))
         cases.append((T, ids, w, x, hot3, has3, y, t3, t2))
     # A spinning kernel blocks any module load (lazy or JIT) and any device-wide synchronize (torch's graph capture
     # does one), so every graph is captured first and the responder starts just before the replays.

@@ -98,6 +98,7 @@ def main() -> None:
             raise SystemExit("rtx server never became ready")
         time.sleep(0.05)
     seg = peer3_seg.Segment(a.seg, g.SEG_BYTES, dev, create=False, zero_header=False)
+    assert seg.u64(g.OFF_VERSION) == g.PROTO_VERSION, "peer3 protocol mismatch"
     stream = torch.cuda.Stream()
     print(f"{a.experts} cold experts of layer {a.layer} on the RTX; GPU time of graph-replayed [send, finish], "
           f"{a.reps} calls per shape over {a.rotate} rotating expert subsets, {a.gap_us:.0f} us host gap", flush=True)
@@ -133,8 +134,7 @@ def main() -> None:
             if r == 0 and a.check and rows:
                 rm = row_map[ids]
                 cold_ids = torch.where(rm < 0, -rm - 1, -1)
-                xq = seg.host[g.OFF_XQ:g.OFF_XQ + 64 * 5120].view(64, 5120)[:T].clone()
-                xs = seg.host[g.OFF_XS:g.OFF_XS + 64 * 160].view(64, 160)[:T].clone()
+                xq, xs = ref.published_inputs(seg, g, T)
                 refo = ref.cold_rows(Wc, xq, xs, cold_ids, w)
                 got = y.cpu().double()
                 has = (cold_ids >= 0).any(dim=1)

@@ -65,7 +65,7 @@ def main() -> None:
                 x = (torch.randn(T, H, generator=gen) * torch.logspace(-3, 1, T)[:, None]).to(torch.bfloat16)
                 x[0, :64] = 0  # an all-zero MXFP8 block
                 ids_d, w_d, x_d = ids.to(dev), w.to(dev), x.to(dev)
-                hot2, has2, pos2, rows2 = peer_fused2.route_send2(peer, ids_d, w_d, row_map, None, x_d, layer, H, K, 64)
+                hot2, has2, pos2, rows2 = peer_fused2.route_send2(peer, ids_d, w_d, row_map, x_d, layer, H, K, 64)
                 hot3 = torch.empty_like(ids_d)
                 has3 = torch.empty(T, dtype=torch.int8, device=dev)
                 g.send(ids_d, w_d.contiguous(), row_map, x_d, hot3, has3, seg.dptr, state, layer)

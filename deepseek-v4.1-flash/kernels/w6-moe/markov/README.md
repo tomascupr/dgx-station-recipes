@@ -7,7 +7,7 @@ drafter time on every K5 step. Drafts 1..5 and their q-cache rows are bit-identi
 are unaffected.
 
 ## Pieces (each armable on its own)
-- **Markov v9** (`w6mk.cu` ABI 4; runtime wrapper `../fastpath/w6_markov.py`; `fastpath_tail_markov_fused.py` unchanged from v5):
+- **Markov v9** (`w6mk.cu` ABI 5; runtime wrapper `fastpath/w6_markov.py`):
   - `Args.n_active`: a device int the kernel reads at start; it runs steps `0..n-1`, clamped to 1..S.
   - Steps n..S-1 leave their draft tokens and q-cache rows untouched.
   - `FusedMarkovLoop.set_active(n)` changes it in stream order with one fill kernel, and only when the value changes.
@@ -49,8 +49,11 @@ are unaffected.
 - `dynk/v4/test_dynk.py`: v3's suite, PASS with and without W6_DYNK_EARLY.
 
 ## Install
-Install `../fastpath/w6_markov.py` + `libw6mk.so` together (ABI 4 refuses the v5 pair), plus
-`fastpath_w9_suffix.py` v4. The shipped recipe has early decisions and dynamic K on; there is no env switch.
+Install `fastpath/w6_markov.py` and the rebuilt `libw6mk.so` together with the W5 kernels and
+`docker/overlay-sampling/vllm-0.31.0.diff`. ABI 5 requires the CUDA draft loop to use the same per-step
+random draws as the [vLLM #61161](https://github.com/vllm-project/vllm/pull/61161) backport.
+Check the backport on a host with `python3 -I verify/step_seed_cpu.py /path/to/stock/vllm`.
+Check the mounted files and compiled library with `python3 -I verify/step_seed.py` inside the GB300 test container.
 
 Engagement lines in ds41.log:
 - `dynamic K v3 on: ...; W6_DYNK_EARLY: decided in propose(), short Markov loop on K_LO steps`;

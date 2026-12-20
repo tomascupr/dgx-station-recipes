@@ -13,12 +13,49 @@ from __future__ import annotations
 import json
 import os
 import struct
+import sys
 
 import torch
 
 H, I, K = 5120, 2304, 6
 FP4_VALUES = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
                           dtype=torch.float64)
+
+
+def xstage(r, dev) -> torch.Tensor:
+    """Reserve one MXFP8 activation row and its scales for each token, as in Peer3Server."""
+    return torch.zeros(r.MAX_TOKENS * (H + H // 32), dtype=torch.uint8, device=dev)
+
+
+def published_inputs(seg, g, n: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Copy the MXFP8 rows from one send. The second bank follows the statistics ring."""
+    assert 1 <= n <= g.MAX_TOKENS
+    base = (g.OFF_XS - g.OFF_XQ) // H
+    # peer3_proto.cuh uses the same bank displacement for Xq, Xs and Out.
+    # The second bank ends with its BF16 output rows at the end of the segment.
+    delta = g.SEG_BYTES - (g.MAX_TOKENS - base) * H * 2 - g.OFF_OUT
+
+    def rows(offset, width):
+        first = seg.host[offset:offset + min(n, base) * width].view(-1, width)
+        if n <= base:
+            return first.clone()
+        second = offset + delta
+        return torch.cat((first, seg.host[second:second + (n - base) * width].view(-1, width)))
+
+    return rows(g.OFF_XQ, H), rows(g.OFF_XS, H // 32)
+
+
+def prepared_weights(w, dev):
+    """Only the standalone RTX fixtures require the external b12x-spec CPU reference."""
+    spec_dir = os.path.join(os.path.dirname(__file__), "..", "..", "b12x-spec")
+    if not os.path.isfile(os.path.join(spec_dir, "spec.py")):
+        raise FileNotFoundError("This test requires the external fastpath/b12x-spec/spec.py")
+    sys.path.insert(0, spec_dir)
+    import spec
+
+    p = spec.logical_to_prepared(w["w13"], w["s13"], w["w2"], w["s2"], hidden_size=H, intermediate_size=I)
+    return {key: tensor.view(torch.uint8).reshape(-1).to(dev)
+            for key, tensor in (("w13", p.w13_rp), ("s13", p.w13_sfb), ("w2", p.w2_rp), ("s2", p.w2_sfb))}
 
 
 def tensor_reader(model: str):

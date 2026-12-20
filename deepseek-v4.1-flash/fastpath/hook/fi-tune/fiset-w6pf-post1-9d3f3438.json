@@ -2329,5 +2329,37 @@
       2
     ]
   ],
-  "_generation": "864648d387643f746b01d1151833254dbc7cb57c411661e1019dcac16f45adb5"
+  "('mxfp8_gemm', 'CuteDSLMxfp8GemmRunner', ((512, 1280), (1280, 4096), (-1,), (163840,), (0,), (-1, 4096), (41943040,)), ('torch.bfloat16', True))": [
+    "CuteDSLMxfp8GemmRunner",
+    [
+      [
+        128,
+        128
+      ],
+      [
+        1,
+        1
+      ],
+      false,
+      false,
+      1
+    ]
+  ],
+  "('mxfp8_gemm', 'CuteDSLMxfp8GemmRunner', ((3584, 5120), (5120, 1536), (-1,), (245760,), (0,), (-1, 1536), (41943040,)), ('torch.bfloat16', True))": [
+    "CuteDSLMxfp8GemmRunner",
+    [
+      [
+        256,
+        192
+      ],
+      [
+        2,
+        2
+      ],
+      false,
+      false,
+      1
+    ]
+  ],
+  "_generation": "26838bbcc61f5f8ce03534d80c3454bc279f981e17577cfa73214aa886e061f5"
 }

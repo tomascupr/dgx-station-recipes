@@ -1,25 +1,12 @@
-# peer tier v3, d1 build (W4 COPY_AHEAD)
+# Peer tier v3 on the GB300 and RTX PRO 6000
 
-This tree is production's peer3 (the v4 RTX kernel) plus one addition for the GB300's copy-ahead (W4
-deliver-copy-d1, `W4_BOUNDARY_COPY_AHEAD=1`). The protocol version is unchanged, and a GB300 without COPY_AHEAD
-ignores the new words.
-- `csrc/peer3_proto.cuh`:
-  - `kOffReady` (1152): a u32 host ready word. The w4 router arms it to 0 before a call's records.
-  - `kOffCap` (1160) = `kCapReady` (`0x52454459`): the capability.
-- `csrc/peer3_rtx_kernel.cuh`: after every done-tag store, the RTX also stores ready = 1 (`st.release.sys`).
-- `csrc/peer3_rtx.cu`: exports `OFF_READY` / `OFF_CAP` / `CAP_READY`.
-- `sidecar/peer_server3.py`: at segment init, writes ready = 0 and the capability.
-- `prebuilt/peer3_rtx_sm120.so`: rebuilt from these sources (PEER3_ARCH=120 JIT build in the production image).
-  `prebuilt/peer3_gb300_sm103.so` is production's, unchanged.
-- This directory is already at `fastpath/peer3/`; restart the sidecar after replacing it.
+The GB300 runs hot experts while the RTX handles cold experts. For MoE calls of up to **128 tokens**,
+a persistent RTX kernel polls a shared memory segment, reads b12x's prepared FP4 weights in place
+and writes the cold rows back. Larger calls use the v2 b12x path in the same sidecar process.
+`T` counts tokens in one MoE call.
 
-# peer tier v3: the cold-expert sidecar without host round trips
-
-v3 replaces the decode-sized (T <= 64) path of the MegaMoE hook's peer tier v2. The v2 path is the sidecar's
-Python poll loop, a CUDA graph replay per call, memcpy nodes and a sync: about 55 us of fixed cost per layer call.
-In v3, one persistent cooperative kernel on the RTX PRO 6000 polls the host-mapped segment itself, reads b12x's
-prepared FP4 weights in place, and writes the cold rows straight back. Prefill-sized calls (T > 64) keep using v2
-(b12x) through the same sidecar process.
+Both prebuilt libraries use **protocol version 3**. The GB300 and RTX must run matching builds.
+The earlier 64-token build used protocol version 2. Upgrade or roll back both containers together.
 
 ## Files
 | path | what |
@@ -30,7 +17,7 @@ prepared FP4 weights in place, and writes the cold rows straight back. Prefill-s
 | `py/peer3_ext.py`, `py/peer3_seg.py` | extension loader (prebuilt .so or JIT) and the shared segment |
 | `py/peer3_stats.py` | per-call statistics: the sidecar's fold of the stats ring, and a read-only `live` / `show` CLI |
 | `sidecar/peer_server3.py` | the sidecar: upstream peer_server2's b12x v2 server plus the v3 kernel |
-| `../fastpath/fastpath_peer3.py` | fastpath component `peer3` for the GB300 |
+| [../fastpath_peer3.py](../fastpath_peer3.py) | fastpath component `peer3` for the GB300 |
 | `prebuilt/` | `peer3_gb300_sm103.so`, `peer3_rtx_sm120.so`, built in the production image |
 | `tests/` | exactness and protocol tests, benchmarks |
 
@@ -39,13 +26,20 @@ prepared FP4 weights in place, and writes the cold rows straight back. Prefill-s
   statistics only: `post_route_ids`, `post_prev_wait`.
 - **Standalone kernels:** `send` (grid T) and `finish` (grid T, optionally a PDL dependent of MegaMoE).
 
-## Protocol (segment `/dev/shm/vllm_peer_tier3`, ~1 MB, pinned and mapped in both processes)
-**GB300 send, per token:**
-- writes the token's MXFP8 row (quantizer bit-identical to `route_send2`) and its route weights;
-- then publishes `word0 = tag16 | 6 cold ids x 8 bit` with a system-scope release;
-- `tag = counter4 | layer6 | (T - 1)6`.
+## Shared memory protocol
 
-**RTX:**
+Both processes map and pin `/dev/shm/vllm_peer_tier3`. The [layout](csrc/peer3_proto.cuh) keeps
+the first 64 rows and the statistics ring at their original offsets for the W4 and MegaMoE kernels.
+An extra region after the ring holds rows 64–127. The sidecar writes `kProtoVersion` at offset 64.
+The GB300 checks it on the first call and fails after 120 seconds by default if the versions differ.
+
+The GB300 writes each cold token's MXFP8 activation and route weights, then publishes its 16-bit
+tag and six 8-bit expert IDs with a system-scope release. The tag holds a 4-bit counter, a 6-bit
+layer and the low six bits of `T - 1`. For T above 64 the sender also stores the tag and full
+length at byte 56 of record zero. The RTX validates the tag before using this extended length
+and clears the field before acknowledging the call.
+
+### RTX execution
 - CTA 0 polls slot 0, reads the T words and lists the cold rows, then releases the call to the grid.
 - Every CTA builds the same plan from the T words, in a warp-parallel and deterministic pass.
 - Tail CTAs stage the MXFP8 rows.
@@ -56,50 +50,59 @@ prepared FP4 weights in place, and writes the cold rows straight back. Prefill-s
 - The last item of a column tile sums its K slices in order, rounds each (token, slot) to bf16, and adds the token's cold slots in top-k order in fp32 (MegaMoE's combine). It writes bf16 rows to the segment.
 - The 20 column finalizers count down; the last one releases `done = tag`.
 
-**GB300 finish:** waits for `done == tag` (always, once per call) and adds the rows. With `PEER3_PDL=1` (default)
-it is launched as a programmatic dependent of MegaMoE, so its wait and its host reads come before
-`griddepcontrol.wait` (measured: -1.0 us per layer call). A parallel placement (the wait and row copy on a side branch
-during a 136-SM MegaMoE, then a device-local add) measured 0-4 us slower and was dropped: the finish's cost is its
-launch, not its host reads. The next saving is fusing the finish into the following kernel (`wait_done` + `add_row`).
+### GB300 finish
 
-**v3.1 additions (protocol version 2; both halves must come from the same build):**
-- The sidecar stamps `kProtoVersion` at segment offset 64. The GB300 waits up to `PEER3_VERSION_WAIT_S` (120 s) for
-  it at its first call and fails the process on a mismatch.
-- Stats ring (32768 x 32 B after the output rows; the segment is now 2,056,192 B). After acknowledging a call, CTA 0
-  of the RTX kernel writes one record: tag, rows, pairs, distinct cold experts, distinct hot experts (from the global
-  ids the send writes at record + 32, tagged), RTX busy time, and the GB300's wait for its previous call (forwarded
-  by the next send through record 0 + 48). The sidecar folds the ring every second and writes per-layer and per-T
-  histograms to `PEER3_STATS_FILE` (default `peer3_stats.json` beside `peer_stats.json`) every 10 s;
-  `python3 py/peer3_stats.py show [file]` prints them, `... live [segment] [seconds]` folds the live segment read-only.
-- The send's per-token publish is one `st.release.sys` (the extra `fence.acq_rel.sys` before it was redundant).
-- Idle parking: the persistent kernel exits after `PEER3_IDLE_S` (default 2) without a call and the sidecar relaunches
-  it when the next call is pending (~0.1 ms once), so an idle sidecar no longer spins the RTX (~180 W).
+For T up to 64, eligible calls fold the cold-row addition into MegaMoE. Calls with 65–128 rows use
+the standalone finish kernel. With `PEER3_PDL=1` the finish can wait for `done == tag` and read
+the returned rows before `griddepcontrol.wait`. It waits for MegaMoE before adding them.
 
-**v3.2 (RTX side only; same protocol version 2, GB300 binary unchanged): next-layer L2 prefetch, `PEER3_PREFETCH_K`**
-(sidecar env, 0..8, default 0 = off). Layer calls arrive in order and the RTX idles between them. After each call
-with work, once its done is out, CTAs 1..G-1 bulk-prefetch (`cp.async.bulk.prefetch.L2`) the next layer's k most
-popular cold experts into the 128 MB L2; CTA 0 learns popularity online (calls touching each cold expert, per layer,
-halved every 1024 calls) and keeps the top 8. It stops early if the next call has already been released; results
-are unchanged. Measured (T=6, popularity-skewed picks, next layer's weights dropped from L2 before each prefetch):
-2 / 4 / 6 distinct experts 48.6 / 68.0 / 93.1 us -> 41.3 / 49.5 / 79.4 us with k=4.
+For eligible small calls W4 enables `COPY_AHEAD`. The sidecar advertises `kCapReady` at offset 1160.
+The W4 router arms the ready word at offset 1152, and the RTX sets it after publishing the done tag.
+That lets the GB300 begin copying cold rows to device memory while MegaMoE runs.
 
-**Determinism:**
-- No atomics touch data. Every reduction has a fixed order. The plan and the K splits depend only on the call and the grid size, which is always all 188 SMs.
-- Output is bit-identical across replays and relaunches.
+### Statistics, parking and prefetch
 
-## Exactness
+The statistics ring holds 32,768 records of 32 bytes. Each carries the full current call width,
+counts of rows, pairs and distinct experts, RTX busy time and any forwarded wait for the previous
+call. The previous tag stores only six width bits. Waits for 65–128 rows can therefore appear in
+the 1–64 bins. The current call counts and busy times use the full width.
+
+The sidecar writes `peer3_stats.json` in its stats directory. From this directory use
+`python3 py/peer3_stats.py show <file>` to read a dump or `python3 py/peer3_stats.py live`
+to sample the mapped segment read-only. The persistent kernel parks after two idle seconds by
+default and the sidecar relaunches it on demand.
+
+The launcher sets `PEER3_PREFETCH_K=4`. The kernel accepts 0–8 and defaults to 0 when run
+without the launcher. After publishing the done tag, CTAs 1..G-1 prefetch the next layer's k most
+popular cold experts into the 128 MB L2 with `cp.async.bulk.prefetch.L2`. CTA 0 counts calls
+touching each cold expert per layer, halves the counts every 1024 calls and keeps the top eight.
+Prefetch stops early if the next call has already been released.
+
+## Historical checks through 64 tokens
+
+These are results from the earlier 64-token implementation. They cover the tested peer kernels
+in isolation. They do not measure the added 65–128 row region or end-to-end generation.
+
+The v3 kernel uses a fixed reduction order. The original tests found identical output across
+replays and relaunches for a fixed call and grid size.
+
+At T=6 with 2, 4 and 6 distinct experts, prefetching four experts reduced times from
+48.6, 68.0 and 93.1 µs to 41.3, 49.5 and 79.4 µs respectively. This test favored popular
+experts and evicted the next layer's weights from L2 before each prefetch.
+
+### Exactness
 **v3 against the fp64 reference of the MegaMoE/checkpoint recipe** (`tests/ref.py`: bf16 gate/up, clamp 10, route weight before FC2, MXFP8 intermediate with MegaMoE's UE8M0 rule, bf16 per-slot outputs, fp32 top-k-order combine, bf16):
 - 99.999% of bf16 elements are bit-equal. The rest are off by 1 bf16 ulp from fp32 accumulation order. Max abs is 2e-3 at T=64.
 - Coverage: all cross-GPU shapes, T = 1..64, and the A2000 logic tests.
 
 **The send:** bit-identical to production's `peer_fused2.route_send2` on 60 cases (layers 0/10/39, T = 1..64, int64 and int32 ids). This covers hot ids, flags, MXFP8 rows, cold ids and weights.
 
-**Production b12x on the same inputs** (`../b12x-cmp`, production's race configs forced):
+**Production b12x on the same inputs** (production's race configs forced):
 - Against the same fp64 recipe: 3.8% rms error, cosine 0.99929, 5% of bf16 elements equal.
 - Replay-to-replay: M=1 is deterministic. At M>=2 it differs by 0.9% rms between replays, from unordered bf16 atomics.
-- v3 removes this noise, so greedy token-identity checks between builds become possible.
+- The v3 reduction removed this source of noise in the tested shapes.
 
-## Measured (RTX PRO 6000 + GB300, cross-GPU)
+### Cross-GPU timing on RTX PRO 6000 and GB300
 Weights are streamed from DRAM: 16 rotating experts, a 300 MB working set larger than the RTX L2. Each figure is the GPU time of graph-replayed `[send, finish]` on the GB300 (publish, RTX work, acknowledgement, add).
 - **v3 round trip:** about 23.5 + 11.9 us per distinct cold expert, from 1.6 TB/s weight streaming. 1 expert is 35.4 us, 2 is 50.8, 4 is 71.1.
 - **b12x for comparison**, graph replay + sync only, without the poll, detect or ack overhead: 2 experts 71 us, 3 experts 85, 4 experts 97, 7 experts 132.
@@ -112,22 +115,17 @@ GB300 cost inside a serving graph:
 | production route_send2 | 5.5-6.1 us |
 | send + finish with an instantly available acknowledgement | 9.7-12.4 us |
 
-## Enable
-`serve/serve.sh` does all of this.  For a manual setup:
+## Launch and rebuild
 
-1. `fastpath/peer3/` is in place and `fastpath/components.py` imports `fastpath_peer3`.
-2. Remove both stale buffers: `rm -f /dev/shm/vllm_peer_tier2 /dev/shm/vllm_peer_tier3`.
-3. Sidecar: `-v "$PWD/fastpath/peer3":/opt/ds41/peer3:ro -e PEER3_DIR=/opt/ds41/peer3
-   -e PEER3_PREBUILT=/opt/ds41/peer3/prebuilt -e CUDA_MODULE_LOADING=EAGER
-   -e VLLM_EXP_PEER3_SHM=/dev/shm/vllm_peer_tier3`, running
-   `python3 /opt/ds41/peer3/sidecar/peer_server3.py --rowmap ... --model /model` instead of the v2 server.
-4. vLLM: `DS41_FASTPATH=peer3[,...]`, `-e PEER3_PREBUILT=/fastpath/peer3/prebuilt
-   -e VLLM_EXP_PEER3_SHM=/dev/shm/vllm_peer_tier3 -e W4_BOUNDARY_PEER3=1`, keep `MEGA_PEER=2` and the other
-   hook flags; prefill still uses v2.  A/B flag (through `DS41_ENV`): `PEER3_PDL=0|1` (default 1).  Test mode:
-   `PEER3_DETERMINISTIC_PREFILL=1` (T > 64 through v3 in 64-token chunks: slow, bit-reproducible greedy runs).
-   Do **not** set `CUDA_MODULE_LOADING=EAGER` in the vLLM container; it loads every module at start-up.
-5. Rollback: the stock sidecar command and `DS41_FASTPATH` without `peer3`.  `peer_server3.py` also serves a
-   v2-only GB300 correctly.
+From the recipe root use `./ds41 up` and `./ds41 verify`. The [launcher](../../serve/serve.sh)
+starts the RTX sidecar first with eager CUDA module loading, mounts the peer libraries read-only
+and sets the two processes up to share the segment. Stop both with `./ds41 down` before changing
+versions. For a rebuild, [kernels/peer3/build.sh](../../kernels/peer3/build.sh) compiles both
+libraries from this directory's `csrc/`. See the [build procedure](../../docs/BUILD-FROM-SOURCE.md).
+
+The standalone `PEER3_ONLY=1` test server and CPU reference checks require a separate
+`fastpath/b12x-spec/spec.py` fixture. It is absent from this repository. Ordinary serving
+and `./ds41 verify` use the bundled b12x code and do not require that fixture.
 
 ## Rules for anything that runs a persistent kernel (learned here)
 - **Module loads.** CUDA's lazy loading, and any runtime module load (Triton JIT, CuTe JIT), stalls behind a spinning kernel. So does a device-wide synchronize; torch's graph capture does one. Preload modules, capture graphs and compile kernels before starting the kernel, or stop it first. The sidecar stops the v3 kernel before any b12x or CUDA work.

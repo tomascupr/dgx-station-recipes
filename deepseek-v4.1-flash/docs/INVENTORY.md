@@ -1,57 +1,24 @@
-# Release-tree inventory
+# Release inventory
 
-Generated from the staging tree. `docs/inventory.tsv` has one row for every file: `path`, `owner`, `role`, `note`.
+Run these commands from `deepseek-v4.1-flash/` in a Git checkout. The first lists the tracked recipe
+files in the index. The second lists the files in the current commit.
 
-**Total: 776 files.** Roles: build 131, docs 43, runtime 602.
+```bash
+git ls-files -- .
+git ls-tree -r --name-only HEAD -- .
+```
 
-## By top-level path
-
-| path | files | owners |
-|---|---:|---|
-| `docker/` | 555 | rv-l2persist, rv-serve, upstream-vendor |
-| `fastpath/` | 91 | rv-serve |
-| `kernels/` | 80 | rv-serve |
-| `verify/` | 16 | rv-serve |
-| `./` | 8 | coordinator, rv-dspark, rv-megamoe, rv-serve |
-| `tools/` | 8 | rv-dspark, rv-serve |
-| `docs/` | 7 | rv-dspark, rv-megamoe |
-| `scripts/` | 5 | rv-serve |
-| `serve/` | 3 | rv-serve |
-| `config/` | 2 | rv-serve |
-| `hf/` | 1 | rv-megamoe |
-
-## Dead files (owner action requested; not deleted here)
-
-| file | owner | why |
-|---|---|---|
-| _none_ | — | — |
-
-`NOTICE.md` was a byte-identical duplicate of `NOTICE`; it was deleted in this sweep (rv-dspark).
-
-## Duplicate source trees/files (owner action requested; not deleted here)
-
-| duplicate | files | canonical copy | owner |
-|---|---:|---|---|
-| `fastpath/peer3/csrc/` | 7 | `kernels/peer3/csrc/` | rv-serve |
-
-The TSV notes every individual file in these groups. The duplicate trees are not all byte-identical: some have build scripts or tests only on one side, so the owner must choose the canonical tree, not blindly delete.
-
-## Pending working-tree changes (not in HEAD)
-
-These are owner edits in progress; they are not part of the committed inventory.
-
-| path | status |
+| Location | Role |
 |---|---|
-| _none_ | — |
+| `ds41`, `scripts/`, `serve/` | Install, launch, inspect and stop the two containers |
+| [config/recipe.env](../config/recipe.env) | Select the fast paths, default rowmap and FlashInfer tuning file under `fastpath/hook/` |
+| [docker/](../docker/README.md) | Mount the frontend, decoder and sampling overlays in vLLM and b12x in the RTX sidecar |
+| [fastpath/](../fastpath/README.md) | Load Python hooks, native libraries and the MegaMoE headers |
+| [kernels/](../kernels/README.md) | Map each prebuilt library to its sources and rebuild script |
+| [verify/](../verify/README.md), `tools/` | Run regression checks and benchmarks, inspect traces and check release files |
 
-## Build-time versus runtime
+The peer kernels have one source tree at [fastpath/peer3/csrc/](../fastpath/peer3/csrc/).
+`kernels/peer3/build.sh` builds both device libraries from that tree. The tracked `.so` files
+under `fastpath/` let the launcher use the matching binaries without a separate build.
 
-- **runtime**: mounted/shipped and read during `ds41 up` or serving (`ds41`, `serve/`, `config/`, `fastpath/` payload, prebuilt `.so`, `docker/b12x/`, `verify/`).
-- **build**: Dockerfiles, overlays, kernel sources, setup/tune/profiling tools, test fixtures.
-- **docs**: README, RESULTS, LIMITATIONS, NOTICE/LICENSE, architecture/build docs.
-- **dead**: unused archives, committed bytecode, stale duplicate config.
-
-## Known generated artifacts
-
-- Prebuilt `.so` files under `fastpath/` and `fastpath/peer3/prebuilt/` are deliberate runtime artifacts (no compiler on the serving node), not dead outputs.
-- The shipped tune file is `fiset-w6pf-post1-13cbba83.json`; `config/recipe.env` still names the old `a5ee9882` file and must be fixed before boot.
+See [NOTICE](../NOTICE) for upstream sources, third-party notices and benchmark data provenance.

@@ -99,7 +99,7 @@ MIX_EARLY = True
 # (bench/mix_offpath.py: MegaMoE ends ~2.4 us earlier than with the M3 in-stream mix; the mix's 16 SMs cost MegaMoE
 # ~1 us). MegaMoE runs at kNumSMs = 144 (deep_gemm.set_num_sms around the call); its output is bitwise independent
 # of kNumSMs (tests/test_mega_nsm.py). This implies MIX_PDL=0.
-MIX_OFFPATH = True
+MIX_OFFPATH = False
 # COMBINE (needs W6's MegaMoE fork v11, fastpath_megamoe.c11_*): for a fused-finish MoE call (T <= 16, our router)
 # the router sets v11's skip_combine word, MegaMoE stops after its L2 epilogues (no combine, no y, no grid sync #2),
 # and the post-MoE seam sums the 7 combine slots itself (v5's order, bitwise) before the cold add. A finish that
@@ -121,7 +121,7 @@ POST_FUSE = True
 ENGRAM_PRE = True
 # W4_BOUNDARY_COPY_AHEAD=1 (needs a sidecar whose RTX kernel writes the host ready word, advertised at segment
 # offset 1160): the RTX's out rows are copied into a device mirror during MegaMoE; see _copy_ahead.
-COPY_AHEAD = False
+COPY_AHEAD = True
 GSIZE = 1               # tokens per seam cluster (C1 A/B 2026-10-24: 129.0 vs 126.4/125.6 steps/s)
 SEAM_MAX_T = 16         # production's MHC_OVERLAP_MAX_TOKENS: the stream path we replicate
 # 16 < T <= 64: production runs DeepGEMM's Mega mHC; w4 mega replicates it (W4_BOUNDARY_MEGA=0 turns it off)

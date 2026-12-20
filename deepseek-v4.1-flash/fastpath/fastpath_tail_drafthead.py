@@ -1,20 +1,12 @@
 """tail_drafthead_*: the DSpark drafter's base logits from a quantized full-vocabulary copy of the LM head (W5).
 
-The drafter shares the target's BF16 lm_head (1.32 GB read per step for 5 rows, ~208 us in the prod trace). These
-components give the drafter its own quantized copy, built in load_draft_model (before KV-cache profiling), and replace
-only DSparkDeepseekV4ForCausalLM.compute_draft_logits; the target head is untouched and every vocabulary row stays a
-candidate (unlike tail_fr*, nothing is truncated). GEMM: DeepGEMM's sm100 block-scaled fp8_fp4_gemm_nt (w5_dghead).
+The target keeps its BF16 LM head. The drafter builds its own full-vocabulary copy before
+KV-cache profiling. Only DSparkDeepseekV4ForCausalLM.compute_draft_logits changes. The
+Markov sampler and its verification cache use the same draft logits.
 
-  component                 weights        activations     extra HBM        head time (graph, L2 cold, M=5)
-  tail_drafthead_mxfp8      MXFP8 (e4m3)   MXFP8 2-term    682,598,400 B    138 us
-  (production cuBLAS BF16 head on the same bench: 222 us)
-
-Drift on 320 real drafter rows with production's Markov bias (bench/qhead_drift.py), KL(q_bf16 || q) at T = 1:
-mxfp8 2-term 2.15e-3 (= BF16 activations); the BF16 head itself is 3.3e-4 from fp64.
-
-The logits feed production's Markov loop (or tail_markov) unchanged, so q is softmax(base_q + markov bias) and the
-q cache the rejection sampler reads holds exactly the logits sampled from: lossless output, DRAFT-ONLY change
-(acceptance only).
+The component name tail_drafthead_mxfp8 is historical. FMT selects the weight format.
+This recipe uses MXFP4 weights with two-term MXFP8 activations in w5_dghead.
+The boot log prints the active format and memory use.
 """
 from __future__ import annotations
 
@@ -28,7 +20,7 @@ except ImportError:  # imported directly by tests
 
 SPECULATOR_MODULE = "vllm.v1.worker.gpu.spec_decode.dspark.speculator"
 NAME = "tail_drafthead_mxfp8"
-FMT = "mxfp8"
+FMT = "mxfp4"
 TWO_TERM = True
 
 

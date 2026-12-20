@@ -27,8 +27,8 @@ REC = np.dtype([("seq", "<u8"), ("tag", "<u4"), ("rows", "<u2"), ("pairs", "<u2"
                 ("n_hot", "<u2"), ("busy_ns", "<u4"), ("prev_wait_ns", "<u4"), ("prev_tag", "<u4")])
 assert REC.itemsize == 32
 
-LAYERS, TMAX = 64, 64
-COLD_BINS, HOT_BINS = 65, 257          # distinct experts per call (cold <= 64 tokens' picks, hot <= 256)
+LAYERS, TMAX = 64, 128
+COLD_BINS, HOT_BINS = 130, 257         # distinct experts per call (cold <= 129, hot <= 256)
 BUSY_US_BIN, BUSY_BINS = 2, 256        # RTX busy time, 2 us bins up to 512 us (last bin = overflow)
 WAIT_US_BIN, WAIT_BINS = 1, 256        # GB300 exposed wait, 1 us bins up to 256 us (last bin = overflow)
 LAG = 8                                # records this close to the newest are left for the next pass
@@ -75,8 +75,11 @@ class StatsFold:
         self.t0 = time.time()
 
     def fold(self, recs: np.ndarray) -> None:
-        tag = recs["tag"].astype(np.int64)
-        layer, T = (tag >> 6) & 63, (tag & 63) + 1
+        raw_tag = recs["tag"].astype(np.int64)
+        tag = raw_tag & 0xFFFF
+        ext_t = (raw_tag >> 16) & 0xFFFF
+        layer = (tag >> 6) & 63
+        T = np.where((ext_t >= 1) & (ext_t <= TMAX), ext_t, (tag & 63) + 1)
         np.add.at(self.calls, (layer, T), 1)
         has = recs["rows"] > 0
         np.add.at(self.work, (layer[has], T[has]), 1)

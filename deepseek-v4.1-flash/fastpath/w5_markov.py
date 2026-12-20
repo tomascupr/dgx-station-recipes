@@ -10,7 +10,7 @@ from __future__ import annotations
 import torch
 
 from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax
+from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 
 # gumbel_sample's block size, so block winners and tie-breaking agree with production.
 BLOCK_SIZE = 1024
@@ -89,7 +89,7 @@ def markov_sample_block(
     # sample_pos is the predicted token's position; the draw is keyed by the position before it.
     pos = tl.load(sample_pos_ptr + row) - 1
     value, idx = gumbel_noised_argmax(
-        logits.to(tl.float32), keys, mask, seed, pos, temp,
+        logits.to(tl.float32), keys, mask, spec_step_seed(seed, step), pos, temp,
         IS_DRAFTING=True, USE_FP64=USE_FP64, APPLY_TEMPERATURE=True,
     )
     if KEYS_ARE_BLOCK:

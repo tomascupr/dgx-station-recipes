@@ -9,6 +9,7 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "py"))
 import peer3_ext  # noqa: E402
 import peer3_seg  # noqa: E402
+import ref  # noqa: E402
 
 
 def main() -> None:
@@ -26,7 +27,7 @@ def main() -> None:
     seg = peer3_seg.Segment(path, r.SEG_BYTES, dev, create=True, zero_header=True)
     layers = torch.zeros(r.MAX_LAYERS * r.LAYER_BYTES, dtype=torch.uint8, device=dev)
     work = torch.zeros(r.WORK_BYTES, dtype=torch.uint8, device=dev)
-    xstage = torch.zeros(64 * 5120, dtype=torch.bfloat16, device=dev)
+    xstage = ref.xstage(r, dev)
     part1 = torch.zeros(r.PART1_FLOATS, dtype=torch.float32, device=dev)
     part2 = torch.zeros(r.PART2_FLOATS, dtype=torch.float32, device=dev)
     inter = torch.zeros(r.MAX_PAIRS * 2304, dtype=torch.uint8, device=dev)

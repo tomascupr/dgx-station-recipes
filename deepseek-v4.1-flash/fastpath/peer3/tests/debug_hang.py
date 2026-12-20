@@ -11,13 +11,13 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "py"))
 import peer3_ext  # noqa: E402
 import peer3_seg  # noqa: E402
+import ref  # noqa: E402
 
 
 def dump(tag, work, seg, g, r):
     w = work.cpu().numpy().tobytes()
-    names = ["epoch", "tag", "exit_flag", "tok_arrive", "plan_epoch", "bar_count", "bar_gen", "done_count", "n_exp",
-             "n_pairs", "ks", "last_tag"]
-    vals = struct.unpack_from("<12I", w, 0)
+    names = ["last_tag", "stat_seq"]  # RtxWork starts with these two words, followed by padding.
+    vals = struct.unpack_from("<2I", w, 0)
     print(tag, dict(zip(names, vals)), "seg done", seg.u64(g.OFF_DONE), "word0", hex(seg.u64(g.OFF_REC)),
           "ctrl", seg.u64(g.OFF_CTRL), flush=True)
 
@@ -33,7 +33,7 @@ def main() -> None:
     seg = peer3_seg.Segment(path, g.SEG_BYTES, dev, create=True, zero_header=True)
     layers = torch.zeros(r.MAX_LAYERS * r.LAYER_BYTES, dtype=torch.uint8, device=dev)
     work = torch.zeros(r.WORK_BYTES, dtype=torch.uint8, device=dev)
-    xstage = torch.zeros(64 * 5120, dtype=torch.bfloat16, device=dev)
+    xstage = ref.xstage(r, dev)
     part1 = torch.zeros(r.PART1_FLOATS, dtype=torch.float32, device=dev)
     part2 = torch.zeros(r.PART2_FLOATS, dtype=torch.float32, device=dev)
     inter = torch.zeros(r.MAX_PAIRS * 2304, dtype=torch.uint8, device=dev)

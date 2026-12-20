@@ -496,6 +496,22 @@ cmd_logs() {
 
 cmd_update() {
   if git -C "$ROOT" remote get-url origin >/dev/null 2>&1; then
+    # Pulling into a live bind mount can mix new GPU kernels with the previous Python ABI.
+    local running service sources source tree
+    tree=$(cd "$ROOT" && pwd -P)
+    running=$(docker ps --format '{{.Names}}') || die "cannot check running containers before update"
+    for service in $running; do
+      case "$service" in ds41|ds41-sidecar) ;; *) continue ;; esac
+      sources=$(docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' "$service") \
+        || die "cannot inspect $service before update"
+      while IFS= read -r source; do
+        [ -n "$source" ] || continue
+        source=$(canon_path "$source") || die "cannot resolve mount $source"
+        case "$source" in
+          "$tree"|"$tree"/*) die "$service uses this checkout. Run ds41 down before ds41 update" ;;
+        esac
+      done <<< "$sources"
+    done
     log "pulling the recipe"
     git -C "$ROOT" pull --ff-only || die "git pull failed; fix the checkout and re-run"
   else
@@ -504,7 +520,7 @@ cmd_update() {
   log "pulling official image $DS41_IMAGE"
   docker pull "$DS41_IMAGE" || die "image pull failed"
   echo "Re-run: ds41 install --no-model"
-  echo "Then:    ds41 down && ds41 up"
+  echo "Then:    ds41 up"
 }
 
 case "${1:-}" in

@@ -18,7 +18,8 @@ namespace peer3 {
 constexpr int kHidden = 5120;
 constexpr int kInter = 2304;
 constexpr int kTopk = 6;
-constexpr int kMaxTokens = 64;
+constexpr int kBaseTokens = 64;
+constexpr int kMaxTokens = 128;
 constexpr int kScalesPerRow = kHidden / 32;  // 160
 
 // Segment layout (bytes). Every region starts on its own 4 KiB page; control words own whole 128 B lines.
@@ -38,20 +39,39 @@ constexpr uint64_t kOffHint = 1024;
 constexpr uint64_t kOffReady = 1152;
 constexpr uint64_t kOffCap = 1160;
 constexpr uint64_t kCapReady = 0x52454459;
-constexpr uint64_t kOffRec = 4096;         // kMaxTokens records of kRecBytes
-constexpr uint64_t kRecBytes = 128;        // word0 at +0, w[6] at +8, global ids int16[6] at +32 (optional)
-constexpr uint64_t kOffXq = kOffRec + kMaxTokens * kRecBytes;            // 12288
-constexpr uint64_t kOffXs = kOffXq + uint64_t(kMaxTokens) * kHidden;    // MXFP8 scales
-constexpr uint64_t kOffOut = ((kOffXs + kMaxTokens * kScalesPerRow + 4095) / 4096) * 4096;
-// Call statistics ring: after acknowledging a call, the RTX writes one 32-byte record (fields, system fence, then
-// seq); the sidecar's host thread folds the records into per-layer histograms. Record: u64 seq, u32 tag, u16 rows
-// (tokens with a cold pick), u16 pairs (cold routes), u16 distinct cold experts, u16 distinct hot experts
-// (0xFFFF = unknown), u32 RTX busy ns (call release to last CTA done; 0 without work), u32 GB300 exposed wait ns of
-// the previous call + u32 that call's tag (0 when not forwarded).
-constexpr uint64_t kOffStatRing = ((kOffOut + uint64_t(kMaxTokens) * kHidden * 2 + 4095) / 4096) * 4096;
+constexpr uint64_t kOffRec = 4096;         // tokens 0..63 records (ABI-pinned for libw4boundary.so)
+constexpr uint64_t kRecBytes = 128;        // word0 at +0, w[6] at +8, gids at +32, prev_wait at +48, ext_T at +56
+constexpr uint64_t kOffXq = kOffRec + kBaseTokens * kRecBytes;           // 12288
+constexpr uint64_t kOffXs = kOffXq + uint64_t(kBaseTokens) * kHidden;    // MXFP8 scales
+constexpr uint64_t kOffOut = ((kOffXs + kBaseTokens * kScalesPerRow + 4095) / 4096) * 4096;
+// Call statistics ring: pinned at original offset 1007616 for peer3_stats.py compatibility.
+constexpr uint64_t kOffStatRing = ((kOffOut + uint64_t(kBaseTokens) * kHidden * 2 + 4095) / 4096) * 4096;
 constexpr uint32_t kStatRing = 32768;
 constexpr uint64_t kStatRecBytes = 32;
-constexpr uint64_t kSegBytes = kOffStatRing + uint64_t(kStatRing) * kStatRecBytes;
+// Overflow region for tokens 64..127 (keeps 0..63 & stat ring byte-identical to v2 for libw4boundary/MegaMoE fold).
+constexpr uint64_t kOffRec2 = ((kOffStatRing + uint64_t(kStatRing) * kStatRecBytes + 4095) / 4096) * 4096;
+constexpr uint64_t kOffXq2 = kOffRec2 + uint64_t(kMaxTokens - kBaseTokens) * kRecBytes;
+constexpr uint64_t kOffXs2 = kOffXq2 + uint64_t(kMaxTokens - kBaseTokens) * kHidden;
+constexpr uint64_t kOffOut2 = ((kOffXs2 + uint64_t(kMaxTokens - kBaseTokens) * kScalesPerRow + 4095) / 4096) * 4096;
+constexpr uint64_t kSegBytes = kOffOut2 + uint64_t(kMaxTokens - kBaseTokens) * kHidden * 2;
+constexpr uint64_t kOffHiDelta = kOffRec2 - kOffRec;
+static_assert(kOffXq2 == kOffXq + kOffHiDelta, "split-segment Xq delta mismatch");
+static_assert(kOffXs2 == kOffXs + kOffHiDelta, "split-segment Xs delta mismatch");
+static_assert(kOffOut2 == kOffOut + kOffHiDelta, "split-segment Out delta mismatch");
+constexpr uint64_t kRecExtT = 56;  // u64 on rec[0]: (uint64_t(tag) << 32) | uint32_t(T) when T > 64 (cleared by RTX)
+
+__host__ __device__ constexpr uint64_t rec_off(int t) {
+  return kOffRec + uint64_t(t >> 6) * kOffHiDelta + uint64_t(t & 63) * kRecBytes;
+}
+__host__ __device__ constexpr uint64_t xq_off(int t) {
+  return kOffXq + uint64_t(t >> 6) * kOffHiDelta + uint64_t(t & 63) * kHidden;
+}
+__host__ __device__ constexpr uint64_t xs_off(int t) {
+  return kOffXs + uint64_t(t >> 6) * kOffHiDelta + uint64_t(t & 63) * kScalesPerRow;
+}
+__host__ __device__ constexpr uint64_t out_off(int t) {
+  return kOffOut + uint64_t(t >> 6) * kOffHiDelta + uint64_t(t & 63) * (kHidden * 2);
+}
 // Optional, statistics only: the token's 6 global expert ids (int16, -1 = masked) at rec + 32 and a copy of the
 // call's tag (u16) at rec + 44, written before word0. The RTX counts distinct hot experts only when the tag matches.
 constexpr uint64_t kRecGids = 32;
@@ -63,11 +83,11 @@ constexpr uint64_t kRecGidsTag = 44;
 constexpr uint64_t kRecPrevWait = 48;
 constexpr int kNumExperts = 384;              // global routed experts per layer
 constexpr uint64_t kMagic = 0x3352454550ull;  // "PEER3"
-constexpr uint64_t kProtoVersion = 2;         // v3.1: stats ring, version word (v3.0 had none); the hint is additive
+constexpr uint64_t kProtoVersion = 3;         // v3.2+: 128-token split segment (0..63 ABI-compatible with w4/MegaMoE)
 
 constexpr int kMaxLayers = 64;
 __host__ __device__ constexpr uint32_t make_tag(uint32_t counter, uint32_t layer, uint32_t T) {
-  return (counter << 12) | (layer << 6) | (T - 1);
+  return (counter << 12) | (layer << 6) | ((T - 1) & 63u);
 }
 __host__ __device__ constexpr uint32_t tag_tokens(uint32_t tag) { return (tag & 63u) + 1; }
 __host__ __device__ constexpr uint32_t tag_layer(uint32_t tag) { return (tag >> 6) & 63u; }

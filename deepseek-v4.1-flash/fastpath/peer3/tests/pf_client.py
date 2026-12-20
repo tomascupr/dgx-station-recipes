@@ -50,7 +50,7 @@ def trim_context() -> torch.device:
 class Mega:
     """Production MegaMoE call on synthetic weights (shapes, dtypes and layouts of DSV4.1-Flash)."""
 
-    def __init__(self, dg, E: int, dev) -> None:
+    def __init__(self, dg, E: int, dev, max_tokens: int) -> None:
         from vllm.models.deepseek_v4.nvidia.ops.prepare_megamoe import prepare_megamoe_inputs
 
         self.dg, self.E, self.prep = dg, E, prepare_megamoe_inputs
@@ -70,7 +70,7 @@ class Mega:
                                                                (dn, sf(1, H, I, 1.0).squeeze(0)))
         del gu, dn
         torch.cuda.empty_cache()
-        self.symm = dg.get_symm_buffer_for_mega_moe(dist.group.WORLD, E, 64, K, H, I, num_shared_experts=1)
+        self.symm = dg.get_symm_buffer_for_mega_moe(dist.group.WORLD, E, max_tokens, K, H, I, num_shared_experts=1)
 
     def __call__(self, x, w, hot_ids, y, sms: int) -> None:
         T = x.shape[0]
@@ -132,7 +132,7 @@ def main() -> None:
     dg.set_pdl(True)
     g = peer3_ext.load("gb300")
     g.preload()
-    mega = Mega(dg, a.hot, dev)
+    mega = Mega(dg, a.hot, dev, g.MAX_TOKENS)
     print(f"MegaMoE: {a.hot} synthetic local experts, default {dg.get_num_sms()} SMs; device memory "
           f"{torch.cuda.memory_allocated() / 2**20:.0f} MiB", flush=True)
     cold = cold_experts(a.experts)
@@ -183,6 +183,7 @@ def main() -> None:
             raise SystemExit("rtx server never became ready")
         time.sleep(0.05)
     seg = peer3_seg.Segment(a.seg, g.SEG_BYTES, dev, create=False, zero_header=False)
+    assert seg.u64(g.OFF_VERSION) == g.PROTO_VERSION, "peer3 protocol mismatch"
     graphs = {}
     outs = {}
     with torch.cuda.stream(stream):
