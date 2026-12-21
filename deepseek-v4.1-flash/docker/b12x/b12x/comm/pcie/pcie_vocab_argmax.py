@@ -300,7 +300,6 @@ class PCIeVocabParallelArgmax:
             bias,
             out,
         )
-        return out
 
     def _run_prepared(self, launcher, base, bias, out):
         """Invoke an already-prepared native launcher after caller validation."""
